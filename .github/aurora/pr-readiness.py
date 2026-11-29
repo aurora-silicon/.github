@@ -81,6 +81,8 @@ HEX_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 VERDICT_RE = re.compile(r"^[^\w\n]*verdict[^\w\n]{0,8}(MERGE|FINISH|HOLD|CLOSE)\b", re.I | re.M)
 
 writes = 0
+RATE = {}  # X-RateLimit-Resource -> remaining, from the latest response
+RATE_FLOOR = 150
 
 
 class WriteCap(Exception):
@@ -112,6 +114,9 @@ def request(method, path, body=None, tries=4):
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 raw = r.read()
+                left = r.headers.get("X-RateLimit-Remaining")
+                if left and left.isdigit():
+                    RATE[r.headers.get("X-RateLimit-Resource") or "core"] = int(left)
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:300]
@@ -168,9 +173,25 @@ query($owner:String!,$name:String!,$n:Int!){
       comments(last:100){totalCount nodes{databaseId body url author{login} authorAssociation createdAt}}
       commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{
         __typename
-        ... on CheckRun{name status conclusion detailsUrl}
+        ... on CheckRun{name status conclusion detailsUrl startedAt CHECK_SUITE}
         ... on StatusContext{context state targetUrl}}}}}}}}}}
 """
+CHECK_SUITE = "checkSuite{app{databaseId} workflowRun{workflow{resourcePath}}}"
+DETAIL_Q_FULL = DETAIL_Q.replace("CHECK_SUITE", CHECK_SUITE)
+DETAIL_Q_BASIC = DETAIL_Q.replace(" CHECK_SUITE", "")
+full_checks = [True]  # False once the token cannot read workflow runs
+
+
+def detail(owner, name, n):
+    if full_checks[0]:
+        try:
+            return graphql(DETAIL_Q_FULL, owner=owner, name=name, n=n)
+        except SystemExit as e:
+            if "workflowRun" not in str(e) and "not accessible" not in str(e).lower():
+                raise
+            log(f"::notice::check suite identity not readable ({e}); cancelled checks are never superseded")
+            full_checks[0] = False
+    return graphql(DETAIL_Q_BASIC, owner=owner, name=name, n=n)
 
 
 # ---------------------------------------------------------------- body parsing
@@ -332,11 +353,23 @@ def ci_state(pr):
     nodes = (((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {})
     ctx = (nodes.get("contexts") or {}).get("nodes") or []
     failing, pending, passed = [], [], 0
-    # A cancelled run is not a verdict on the code. When the same check
-    # name also completed SUCCESS at this head (a re-run, or the twin of a
-    # job routed to another runner pool), the cancelled one is superseded.
-    succeeded = {c["name"] for c in ctx if c["__typename"] == "CheckRun"
-                 and c["status"] == "COMPLETED" and c["conclusion"] == "SUCCESS"}
+    # A cancelled run is not a verdict on the code. It is superseded when
+    # the same job (same app, same workflow file, same check name) started
+    # later and passed at this head: a re-run, or a pr-text run cancelled by
+    # the next edit. Without the workflow identity nothing is superseded.
+    def job(c):
+        cs = c.get("checkSuite") or {}
+        app = (cs.get("app") or {}).get("databaseId")
+        wf = ((cs.get("workflowRun") or {}).get("workflow") or {}).get("resourcePath")
+        return (app, wf, c["name"]) if app and wf else None
+    latest_ok = {}
+    for c in ctx:
+        if c["__typename"] == "CheckRun" and c["status"] == "COMPLETED" and c["conclusion"] == "SUCCESS" and job(c):
+            latest_ok[job(c)] = max(latest_ok.get(job(c), ""), c.get("startedAt") or "")
+
+    def superseded(c):
+        k, t = job(c), c.get("startedAt") or ""
+        return bool(k and t and latest_ok.get(k, "") > t)
     for c in ctx:
         if c["__typename"] == "CheckRun":
             name = c["name"]
@@ -344,7 +377,7 @@ def ci_state(pr):
                 continue
             if c["status"] != "COMPLETED":
                 pending.append(name)
-            elif c["conclusion"] == "CANCELLED" and name in succeeded:
+            elif c["conclusion"] == "CANCELLED" and superseded(c):
                 passed += 1
             elif c["conclusion"] in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
                 failing.append(f"[{name}]({c.get('detailsUrl') or pr['url']})")
@@ -385,9 +418,14 @@ def is_row(line, head):
             and not NOT_ROW_RE.search(line))
 
 
-BLOBS_CHUNK = 50
 _resolved = {}
 _same = {}
+_head_mb = {}
+COMPARE_MAX = 300  # the compare API lists at most 300 files
+
+
+class Unknown(Exception):
+    """The API could not answer: neither proof nor disproof."""
 
 
 def resolve_sha(token):
@@ -402,73 +440,107 @@ def resolve_sha(token):
     return _resolved[token]
 
 
-COMPARE_MAX = 300  # the compare API lists at most 300 files
+def rate_low():
+    return any(v < RATE_FLOOR for v in RATE.values())
 
 
-def pr_paths(pr, sha):
-    """Files the PR changes at its head, plus the files the commit `sha`
-    changes against the base branch (so a later revert of one of the
-    PR's files is seen), or None when either list is empty or truncated."""
-    files = pr.get("files") or {}
-    nodes = files.get("nodes") or []
-    if not nodes or files.get("totalCount", 0) > len(nodes):
-        return None
-    paths = {f["path"] for f in nodes}
-    base = urllib.request.quote(pr["baseRefName"], safe="")
-    then = []
-    for page in range(1, COMPARE_MAX // 100 + 2):
-        r = request("GET", f"/repos/{REPO}/compare/{base}...{sha}?per_page=100&page={page}")
-        got = r.get("files") or []
-        then += got
-        if len(got) < 100:
-            break
-    if not then or len(then) >= COMPARE_MAX:
-        return None
-    for f in then:
-        paths.add(f["filename"])
-        if f.get("previous_filename"):
-            paths.add(f["previous_filename"])
-    return sorted(paths)
+def compare(a, b, files=True):
+    """(merge-base SHA, files changed on b since it, status), or Unknown.
+    The compare API lists the changed files (at most 300 for the whole
+    comparison) on the first page only; per_page pages the commits."""
+    try:
+        r = request("GET", f"/repos/{REPO}/compare/{a}...{b}?per_page=1")
+    except SystemExit as e:
+        raise Unknown(str(e))
+    mb = (r.get("merge_base_commit") or {}).get("sha") or ""
+    out = r.get("files") or []
+    if not mb or (files and len(out) >= COMPARE_MAX):
+        raise Unknown("compare truncated or without a merge base")
+    return mb, out, r.get("status") or ""
+
+
+def entries(sha_dirs):
+    """{(sha, dir): {name: (oid, mode, type)} or None if the dir is absent}.
+    Raises Unknown unless every commit resolves and every dir is a tree."""
+    owner, name = REPO.split("/", 1)
+    keys = sorted(sha_dirs)
+    shas = sorted({k[0] for k in keys})
+    decl, sel, var = [], [], {"owner": owner, "name": name}
+    for i, sha in enumerate(shas):
+        decl.append(f"$c{i}:String!")
+        sel.append(f"c{i}:object(expression:$c{i}){{oid}}")
+        var[f"c{i}"] = sha
+    for i, (sha, d) in enumerate(keys):
+        decl.append(f"$t{i}:String!")
+        sel.append(f"t{i}:object(expression:$t{i}){{__typename ... on Tree{{entries{{name oid mode type}}}}}}")
+        var[f"t{i}"] = f"{sha}:{d}"
+    q = "query($owner:String!,$name:String!," + ",".join(decl) + "){repository(owner:$owner,name:$name){" + " ".join(sel) + "}}"
+    try:
+        r = graphql(q, **var)["repository"]
+    except SystemExit as e:
+        raise Unknown(str(e))
+    for i, sha in enumerate(shas):
+        if (r.get(f"c{i}") or {}).get("oid") != sha:
+            raise Unknown(f"commit {short(sha)} does not resolve")
+    out = {}
+    for i, k in enumerate(keys):
+        t = r.get(f"t{i}")
+        if t is None:
+            out[k] = None  # the commit resolves, so the directory is absent
+        elif t.get("__typename") != "Tree" or t.get("entries") is None:
+            raise Unknown(f"{k[1] or '/'} is not a directory at {short(k[0])}")
+        else:
+            out[k] = {e["name"]: (e["oid"], e["mode"], e["type"]) for e in t["entries"]}
+    return out
 
 
 def same_pr_files(pr, sha, head):
     """merge-policy.md 5: a forward merge or rebase that leaves the changed
-    files byte-identical keeps the row. True only when every file the PR
-    changes has the same blob (or is absent) at both commits."""
+    files byte-identical keeps the row.
+
+    True when the base only moved forward and every file the PR changes
+    (at the head, and at `sha` against the base branch) has the same tree
+    entry (blob or submodule commit, mode, type) or is absent at both
+    commits. False when that is disproved, None when the API could not
+    tell (rate limit, errors, truncated lists)."""
     if not sha or sha == head:
         return False
     key = (pr["number"], sha, head)
     if key in _same:
         return _same[key]
-    owner, name = REPO.split("/", 1)
-    ok = True
+    res = None
     try:
-        paths = pr_paths(pr, sha)
-        if not paths:
-            raise SystemExit("file list empty or truncated")
-        for i in range(0, len(paths), BLOBS_CHUNK):
-            chunk = paths[i:i + BLOBS_CHUNK]
-            decl, sel, var = [], [], {"owner": owner, "name": name}
-            for j, path in enumerate(chunk):
-                for side, ref in (("a", sha), ("b", head)):
-                    v = f"{side}{j}"
-                    decl.append(f"${v}:String!")
-                    sel.append(f"{v}:object(expression:${v}){{oid}}")
-                    var[v] = f"{ref}:{path}"
-            q = ("query($owner:String!,$name:String!," + ",".join(decl) + "){repository(owner:$owner,name:$name){"
-                 + " ".join(sel) + "}}")
-            r = graphql(q, **var)["repository"]
-            for j in range(len(chunk)):
-                if (r.get(f"a{j}") or {}).get("oid") != (r.get(f"b{j}") or {}).get("oid"):
-                    ok = False
-                    break
-            if not ok:
-                break
-    except SystemExit as e:
+        if rate_low():
+            raise Unknown("API rate limit low")
+        files = pr.get("files") or {}
+        nodes = files.get("nodes") or []
+        if not nodes or files.get("totalCount", 0) > len(nodes):
+            raise Unknown("PR file list empty or truncated")
+        base = urllib.request.quote(pr["baseRefName"], safe="")
+        mb_then, then, _ = compare(base, sha)
+        if not then:
+            res = False  # the commit adds nothing to the base: not this PR
+        else:
+            if pr["number"] not in _head_mb:
+                _head_mb[pr["number"]] = compare(base, head, files=False)[0]
+            mb_now = _head_mb[pr["number"]]
+            if mb_then != mb_now and compare(mb_then, mb_now, files=False)[2] != "ahead":
+                res = False  # the base did not move forward (retarget or older base)
+            else:
+                paths = {f["path"] for f in nodes}
+                for f in then:
+                    paths.add(f["filename"])
+                    if f.get("previous_filename"):
+                        paths.add(f["previous_filename"])
+                split = {pth: (pth.rsplit("/", 1) if "/" in pth else ["", pth]) for pth in paths}
+                tree = entries({(c, d) for d, _ in split.values() for c in (sha, head)})
+                res = all(((tree[(sha, d)] or {}).get(b)) == ((tree[(head, d)] or {}).get(b))
+                          for d, b in split.values())
+    except Unknown as e:
         log(f"#{pr['number']}: equivalence {short(sha)}..{short(head)} unknown: {e}")
-        ok = False
-    _same[key] = ok
-    return ok
+        res = None
+    _same[key] = res
+    return res
 
 
 MAX_EQUIV = 6
@@ -492,19 +564,25 @@ def find_row(pr, sec, head):
     # A row at an earlier commit still counts when the PR's changed files
     # are byte-identical at the head (a merge of the base branch, a clean
     # rebase, or a candidate that carries the PR unchanged).
-    tried = set()
+    tried, unsure = set(), False
     for where, text in sources:
         for line in text.splitlines():
             if not (MAC_RE.search(line) and RESULT_RE.search(line)) or NOT_ROW_RE.search(line):
                 continue
             for tok in HEX_RE.findall(line.lower()):
-                if tok in tried or head.startswith(tok) or len(tried) >= MAX_EQUIV:
+                if tok in tried or head.startswith(tok) or len(tried) >= MAX_EQUIV or re.fullmatch(r"20\d{6}", tok):
                     continue
                 tried.add(tok)
                 sha = resolve_sha(tok)
-                if sha and same_pr_files(pr, sha, head):
+                eq = same_pr_files(pr, sha, head) if sha else False
+                if eq:
                     return "ok", (f"{where} at `{short(sha)}`; the changed files are byte-identical "
                                   f"at `{short(head)}`")
+                if eq is None:
+                    unsure = True
+    if unsure:
+        return "missing", (f"no line with the head SHA `{short(head)}`; a row at an earlier commit could not "
+                           "be compared yet (checked again on the next run)")
     return "missing", f"no line with the head SHA `{short(head)}`, a Mac and a result in the PR body or a comment"
 
 
@@ -580,14 +658,18 @@ def evaluate(pr, rules, prev_hwok):
     row, row_msg = find_row(pr, sec, head)
     hwok_head = prev_hwok
     if HWOK_LABEL in labels:
-        if prev_hwok and prev_hwok != head and not same_pr_files(pr, prev_hwok, head):
+        # The label vouches for the commit it was set on (hwok in the marker).
+        eq = same_pr_files(pr, prev_hwok, head) if prev_hwok and prev_hwok != head else True
+        if eq is False:
             labels.discard(HWOK_LABEL)
             hwok_head = ""
+        elif eq is None:
+            hwok_head = prev_hwok  # keep the label, do not count it until compared
         else:
-            hwok_head = head
+            hwok_head = prev_hwok or head
             if row != "ok":
-                row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(prev_hwok or head)}`" + (
-                    f"; the changed files are byte-identical at `{short(head)}`" if prev_hwok and prev_hwok != head else "")
+                row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(hwok_head)}`" + (
+                    f"; the changed files are byte-identical at `{short(head)}`" if hwok_head != head else "")
     else:
         hwok_head = ""
     conflict = pr["mergeable"] == "CONFLICTING"
@@ -675,12 +757,15 @@ def apply(owner, name, pr, want, have_after, body, event_pr, new_pr):
     have = {l["name"] for l in pr["labels"]["nodes"]}
     add = sorted(want - have)
     remove = sorted(l for l in have if (owned(l) and l not in want) or (l == HWOK_LABEL and l not in have_after))
+    # Removals first, ready-to-merge first of all: a run cut short must not
+    # leave ready-to-merge next to a new blocker.
+    remove.sort(key=lambda l: l != "ready-to-merge")
+    for l in remove:
+        request("DELETE", f"/repos/{owner}/{name}/issues/{n}/labels/{urllib.request.quote(l, safe='')}")
     for l in add:
         ensure_label(owner, name, l)
     if add:
         request("POST", f"/repos/{owner}/{name}/issues/{n}/labels", {"labels": add})
-    for l in remove:
-        request("DELETE", f"/repos/{owner}/{name}/issues/{n}/labels/{urllib.request.quote(l, safe='')}")
     mine = bot_comments(pr)
     changed = bool(add or remove)
     if mine:
@@ -738,7 +823,7 @@ def main():
                 log(f"time budget used; {len(todo) - i} PRs left for the next sweep")
                 break
             try:
-                pr = graphql(DETAIL_Q, owner=owner, name=name, n=n)["repository"]["pullRequest"]
+                pr = detail(owner, name, n)["repository"]["pullRequest"]
             except SystemExit as e:
                 log(f"::warning::#{n}: {e}")
                 failed += 1
