@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1"
+LOGIC = "2"  # bump when evaluation changes: the next sweep re-reads every PR
 MARKER = "<!-- aurora-pr-readiness"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -331,6 +332,11 @@ def ci_state(pr):
     nodes = (((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {})
     ctx = (nodes.get("contexts") or {}).get("nodes") or []
     failing, pending, passed = [], [], 0
+    # A cancelled run is not a verdict on the code. When the same check
+    # name also completed SUCCESS at this head (a re-run, or the twin of a
+    # job routed to another runner pool), the cancelled one is superseded.
+    succeeded = {c["name"] for c in ctx if c["__typename"] == "CheckRun"
+                 and c["status"] == "COMPLETED" and c["conclusion"] == "SUCCESS"}
     for c in ctx:
         if c["__typename"] == "CheckRun":
             name = c["name"]
@@ -338,6 +344,8 @@ def ci_state(pr):
                 continue
             if c["status"] != "COMPLETED":
                 pending.append(name)
+            elif c["conclusion"] == "CANCELLED" and name in succeeded:
+                passed += 1
             elif c["conclusion"] in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
                 failing.append(f"[{name}]({c.get('detailsUrl') or pr['url']})")
             else:
@@ -377,12 +385,102 @@ def is_row(line, head):
             and not NOT_ROW_RE.search(line))
 
 
+BLOBS_CHUNK = 50
+_resolved = {}
+_same = {}
+
+
+def resolve_sha(token):
+    """Full commit SHA for a 7+ hex prefix in this repository, or None."""
+    if token not in _resolved:
+        try:
+            r = request("GET", f"/repos/{REPO}/commits/{token}")
+            sha = r.get("sha") or ""
+            _resolved[token] = sha if re.fullmatch(r"[0-9a-f]{40}", sha) and sha.startswith(token) else None
+        except SystemExit:  # unknown, ambiguous or not reachable: fail closed
+            _resolved[token] = None
+    return _resolved[token]
+
+
+COMPARE_MAX = 300  # the compare API lists at most 300 files
+
+
+def pr_paths(pr, sha):
+    """Files the PR changes at its head, plus the files the commit `sha`
+    changes against the base branch (so a later revert of one of the
+    PR's files is seen), or None when either list is empty or truncated."""
+    files = pr.get("files") or {}
+    nodes = files.get("nodes") or []
+    if not nodes or files.get("totalCount", 0) > len(nodes):
+        return None
+    paths = {f["path"] for f in nodes}
+    base = urllib.request.quote(pr["baseRefName"], safe="")
+    then = []
+    for page in range(1, COMPARE_MAX // 100 + 2):
+        r = request("GET", f"/repos/{REPO}/compare/{base}...{sha}?per_page=100&page={page}")
+        got = r.get("files") or []
+        then += got
+        if len(got) < 100:
+            break
+    if not then or len(then) >= COMPARE_MAX:
+        return None
+    for f in then:
+        paths.add(f["filename"])
+        if f.get("previous_filename"):
+            paths.add(f["previous_filename"])
+    return sorted(paths)
+
+
+def same_pr_files(pr, sha, head):
+    """merge-policy.md 5: a forward merge or rebase that leaves the changed
+    files byte-identical keeps the row. True only when every file the PR
+    changes has the same blob (or is absent) at both commits."""
+    if not sha or sha == head:
+        return False
+    key = (pr["number"], sha, head)
+    if key in _same:
+        return _same[key]
+    owner, name = REPO.split("/", 1)
+    ok = True
+    try:
+        paths = pr_paths(pr, sha)
+        if not paths:
+            raise SystemExit("file list empty or truncated")
+        for i in range(0, len(paths), BLOBS_CHUNK):
+            chunk = paths[i:i + BLOBS_CHUNK]
+            decl, sel, var = [], [], {"owner": owner, "name": name}
+            for j, path in enumerate(chunk):
+                for side, ref in (("a", sha), ("b", head)):
+                    v = f"{side}{j}"
+                    decl.append(f"${v}:String!")
+                    sel.append(f"{v}:object(expression:${v}){{oid}}")
+                    var[v] = f"{ref}:{path}"
+            q = ("query($owner:String!,$name:String!," + ",".join(decl) + "){repository(owner:$owner,name:$name){"
+                 + " ".join(sel) + "}}")
+            r = graphql(q, **var)["repository"]
+            for j in range(len(chunk)):
+                if (r.get(f"a{j}") or {}).get("oid") != (r.get(f"b{j}") or {}).get("oid"):
+                    ok = False
+                    break
+            if not ok:
+                break
+    except SystemExit as e:
+        log(f"#{pr['number']}: equivalence {short(sha)}..{short(head)} unknown: {e}")
+        ok = False
+    _same[key] = ok
+    return ok
+
+
+MAX_EQUIV = 6
+
+
 def find_row(pr, sec, head):
     if re.search(r"no runtime (change|effect)", sec.get("tested", ""), re.I):
         return "ok", "not needed: no runtime change"
     for line in strip_comments(pr["body"] or "").splitlines():
         if is_row(line, head):
             return "ok", f"in the PR body at `{short(head)}`"
+    sources = [("the PR body", strip_comments(pr["body"] or ""))]
     for c in reversed(pr["comments"]["nodes"]):
         body = strip_comments(c["body"] or "")
         if MARKER in (c["body"] or ""):
@@ -390,6 +488,23 @@ def find_row(pr, sec, head):
         for line in body.splitlines():
             if is_row(line, head):
                 return "ok", f"[comment]({c['url']}) at `{short(head)}`"
+        sources.append((f"[comment]({c['url']})", body))
+    # A row at an earlier commit still counts when the PR's changed files
+    # are byte-identical at the head (a merge of the base branch, a clean
+    # rebase, or a candidate that carries the PR unchanged).
+    tried = set()
+    for where, text in sources:
+        for line in text.splitlines():
+            if not (MAC_RE.search(line) and RESULT_RE.search(line)) or NOT_ROW_RE.search(line):
+                continue
+            for tok in HEX_RE.findall(line.lower()):
+                if tok in tried or head.startswith(tok) or len(tried) >= MAX_EQUIV:
+                    continue
+                tried.add(tok)
+                sha = resolve_sha(tok)
+                if sha and same_pr_files(pr, sha, head):
+                    return "ok", (f"{where} at `{short(sha)}`; the changed files are byte-identical "
+                                  f"at `{short(head)}`")
     return "missing", f"no line with the head SHA `{short(head)}`, a Mac and a result in the PR body or a comment"
 
 
@@ -465,13 +580,14 @@ def evaluate(pr, rules, prev_hwok):
     row, row_msg = find_row(pr, sec, head)
     hwok_head = prev_hwok
     if HWOK_LABEL in labels:
-        if prev_hwok and prev_hwok != head:
+        if prev_hwok and prev_hwok != head and not same_pr_files(pr, prev_hwok, head):
             labels.discard(HWOK_LABEL)
             hwok_head = ""
         else:
             hwok_head = head
             if row != "ok":
-                row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(head)}`"
+                row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(prev_hwok or head)}`" + (
+                    f"; the changed files are byte-identical at `{short(head)}`" if prev_hwok and prev_hwok != head else "")
     else:
         hwok_head = ""
     conflict = pr["mergeable"] == "CONFLICTING"
@@ -589,7 +705,7 @@ def main():
             state = json.load(open(state_file))
         except ValueError:
             state = {}
-    gen = f"{VERSION}:{co_sha}"
+    gen = f"{VERSION}:{LOGIC}:{co_sha}"
     if state.get("_gen") != gen:
         state = {"_gen": gen}
     only = os.environ.get("PR", "").strip()
