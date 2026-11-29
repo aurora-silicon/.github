@@ -167,7 +167,7 @@ query($owner:String!,$name:String!,$n:Int!){
       number state title body url createdAt updatedAt isDraft mergeable reviewDecision
       headRefOid baseRefName author{login __typename}
       labels(first:50){nodes{name}}
-      files(first:100){totalCount nodes{path}}
+      files(first:100){totalCount nodes{path changeType}}
       latestOpinionatedReviews(first:30){nodes{state author{login} authorAssociation submittedAt url commit{oid}}}
       reviews(last:30){nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}
       comments(last:100){totalCount nodes{databaseId body url author{login} authorAssociation createdAt}}
@@ -522,18 +522,24 @@ def same_pr_files(pr, sha, head):
             res = False  # the commit adds nothing to the base: not this PR
         else:
             if pr["number"] not in _head_mb:
-                _head_mb[pr["number"]] = compare(base, head, files=False)[0]
-            mb_now = _head_mb[pr["number"]]
+                mb, now_files, _ = compare(base, head)
+                _head_mb[pr["number"]] = (mb, now_files)
+            mb_now, now_files = _head_mb[pr["number"]]
             if mb_then != mb_now and compare(mb_then, mb_now, files=False)[2] != "ahead":
                 res = False  # the base did not move forward (retarget or older base)
             else:
                 paths = {f["path"] for f in nodes}
-                for f in then:
+                for f in then + now_files:  # old paths of renames on either side
                     paths.add(f["filename"])
                     if f.get("previous_filename"):
                         paths.add(f["previous_filename"])
                 split = {pth: (pth.rsplit("/", 1) if "/" in pth else ["", pth]) for pth in paths}
                 tree = entries({(c, d) for d, _ in split.values() for c in (sha, head)})
+                for f in nodes:  # a file the head has must be listed at the head
+                    if f.get("changeType") != "DELETED":
+                        d, b = split[f["path"]]
+                        if not (tree[(head, d)] or {}).get(b):
+                            raise Unknown(f"{f['path']} not found at the head")
                 res = all(((tree[(sha, d)] or {}).get(b)) == ((tree[(head, d)] or {}).get(b))
                           for d, b in split.values())
     except Unknown as e:
@@ -665,6 +671,9 @@ def evaluate(pr, rules, prev_hwok):
             hwok_head = ""
         elif eq is None:
             hwok_head = prev_hwok  # keep the label, do not count it until compared
+            if row != "ok":
+                row_msg = (f"`{HWOK_LABEL}` was set for `{short(prev_hwok)}`; GitHub could not compare it with "
+                           f"`{short(head)}` yet (checked again on the next run; a maintainer may re-apply the label)")
         else:
             hwok_head = prev_hwok or head
             if row != "ok":
