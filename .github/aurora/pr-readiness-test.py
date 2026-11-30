@@ -55,7 +55,7 @@ def pr(files, body="", comments=(), checks=()):
             "comments": {"nodes": [{"body": c, "url": "c"} for c in comments]},
             "commits": {"nodes": [{"commit": {"committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {"nodes": list(checks)}}}}]}}
 def reset():
-    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m._eq.clear(); m.UNSURE.clear()
+    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m._eq.clear(); m.UNSURE.clear(); m.CARRIED.clear()
     for d in (TREES, BASEFILES, MBASE, AHEAD): d.clear()
     FAIL.clear()
 fails = 0
@@ -167,12 +167,12 @@ check("apply deletes ready-to-merge first", (order[0], "ready-to-merge" in calls
 import json, tempfile
 def run_main(prdict, statefile, tree_fail):
     reset_keep = dict(TREES), dict(BASEFILES)
-    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m.UNSURE.clear(); m._eq.clear()
+    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m.UNSURE.clear(); m._eq.clear(); m.CARRIED.clear()
     seen = []
     def gql(q, **v):
         if "pullRequests(states:OPEN" in q:
             return {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [
-                {"number": 1, "updatedAt": "U1", "headRefOid": H, "isDraft": False, "mergeable": "MERGEABLE", "reviewDecision": None,
+                {"number": 1, "updatedAt": "U1", "headRefOid": H, "baseRefOid": prdict["baseRefOid"], "isDraft": False, "mergeable": "MERGEABLE", "reviewDecision": None,
                  "labels": {"nodes": [{"name": l} for l in prdict["_labels"]]}, "commits": {"nodes": []}}]}}}
         if "pullRequest(number:$n)" in q:
             seen.append(1)
@@ -211,5 +211,23 @@ check("recovered comparison clears needs-hw-row", "needs-hw-row" in P["_labels"]
 r3 = run_main(P, sf, tree_fail=False)
 r4 = run_main(P, sf, tree_fail=False)
 check("settled PR skipped once stable", r4, 0)
+os.unlink(sf)
+# App review: a base-only move re-reads PRs whose row was carried (and only those)
+reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = ["f.c"]
+P2 = dict(P); P2["_labels"] = []; P2["baseRefOid"] = TIP
+sf = tempfile.mktemp()
+run_main(P2, sf, tree_fail=False); run_main(P2, sf, tree_fail=False)
+stable = run_main(P2, sf, tree_fail=False)
+P2["baseRefOid"] = TIP2
+moved = run_main(P2, sf, tree_fail=False)
+after = run_main(P2, sf, tree_fail=False)
+check("carried row re-read when only the base tip moves", (stable, moved, after), (0, 1, 0))
+os.unlink(sf)
+reset(); TREES[H] = {"f.c": "1"}
+P3 = dict(P); P3["_labels"] = []; P3["baseRefOid"] = TIP; P3["body"] = "Tested: nothing yet\nRisk: two-way, M2"
+sf = tempfile.mktemp()
+run_main(P3, sf, tree_fail=False); run_main(P3, sf, tree_fail=False)
+P3["baseRefOid"] = TIP2
+check("PR without a carried row not re-read on a base move", run_main(P3, sf, tree_fail=False), 0)
 os.unlink(sf)
 sys.exit(1 if fails else 0)

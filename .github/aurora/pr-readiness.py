@@ -149,7 +149,7 @@ query($owner:String!,$name:String!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequests(states:OPEN,first:50,after:$after){
       pageInfo{hasNextPage endCursor}
-      nodes{number updatedAt headRefOid isDraft mergeable reviewDecision
+      nodes{number updatedAt headRefOid baseRefOid isDraft mergeable reviewDecision
         labels(first:30){nodes{name}}
         commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}
 """
@@ -422,6 +422,7 @@ _resolved = {}  # token -> full SHA, or "" when GitHub says no such commit (kept
 _eq = {}  # "base tip|sha|head" -> True/False (kept across sweeps; only definite answers)
 _same = {}
 UNSURE = set()  # PRs with an unknown comparison: the next sweep reads them again
+CARRIED = set()  # PRs whose row (or hw-row-ok) counts through an earlier commit
 _head_mb = {}
 COMPARE_MAX = 300  # the compare API lists at most 300 files
 
@@ -598,6 +599,7 @@ def find_row(pr, sec, head):
                 sha = resolve_sha(tok)
                 eq = same_pr_files(pr, sha, head) if sha else False
                 if eq:
+                    CARRIED.add(pr["number"])
                     return "ok", (f"{where} at `{short(sha)}`; the changed files are byte-identical "
                                   f"at `{short(head)}`")
                 if eq is None:
@@ -692,6 +694,8 @@ def evaluate(pr, rules, prev_hwok):
                            f"`{short(head)}` yet (checked again on the next run; a maintainer may re-apply the label)")
         else:
             hwok_head = prev_hwok or head
+            if hwok_head != head:
+                CARRIED.add(pr["number"])
             if row != "ok":
                 row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(hwok_head)}`" + (
                     f"; the changed files are byte-identical at `{short(head)}`" if hwok_head != head else "")
@@ -834,7 +838,10 @@ def main():
                 heads_now.add(p["headRefOid"])
                 roll = (((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state")
                 fp = "|".join(str(x) for x in (p["headRefOid"], p["updatedAt"], roll, p["mergeable"], p["reviewDecision"], p["isDraft"], sorted(l["name"] for l in p["labels"]["nodes"])))
-                if state.get(str(p["number"]), {}).get("fp") != fp:
+                old = state.get(str(p["number"]), {})
+                # A row carried from an earlier commit was proved against
+                # one base tip: read the PR again when the base moves.
+                if old.get("fp") != fp or (old.get("tip") and old["tip"] != p.get("baseRefOid")):
                     todo.append(p["number"])
                 state.setdefault(str(p["number"]), {})["seen"] = fp
             if not d["pageInfo"]["hasNextPage"]:
@@ -892,6 +899,10 @@ def main():
                 # A PR with an unknown comparison stays eligible, so it is
                 # compared again once the API answers.
                 st["fp"] = st["seen"] if not only and n not in UNSURE else ""
+            if n in CARRIED and pr and pr.get("baseRefOid"):
+                st["tip"] = pr["baseRefOid"]
+            else:
+                st.pop("tip", None)
     finally:
         if state_file:
             for v in state.values():
