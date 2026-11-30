@@ -214,11 +214,12 @@ def more_contexts(owner, name, pr):
     commit = (((pr or {}).get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
     roll = commit.get("statusCheckRollup") or {}
     ctx = roll.get("contexts") or {}
+    if not roll.get("contexts"):
+        return  # no status rollup at all: nothing to page
     page = ctx.get("pageInfo")
-    if page is not None and not isinstance(page.get("hasNextPage"), bool):
-        ctx["truncated"] = True  # first page without a page flag
+    if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
+        ctx["truncated"] = True  # contexts without page metadata: never read the prefix as the whole list
         return
-    page = page or {}
     pages = 1
     while page.get("hasNextPage"):
         if pages >= MAX_CONTEXT_PAGES:

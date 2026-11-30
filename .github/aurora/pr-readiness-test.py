@@ -193,6 +193,16 @@ P6 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedD
     "pageInfo": {}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
 m.more_contexts("o", "r", P6)
 check("first page with an empty pageInfo reads as pending", m.ci_state(P6)[0], "pending")
+for name, pi in (("absent", "ABSENT"), ("null", None)):
+    c = {"nodes": [CRn("a", "SUCCESS")]}
+    if pi != "ABSENT":
+        c["pageInfo"] = pi
+    P7 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": c}}}]}}
+    m.more_contexts("o", "r", P7)
+    check(f"first page with {name} pageInfo reads as pending", m.ci_state(P7)[0], "pending")
+P8 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": None}}]}}
+m.more_contexts("o", "r", P8)
+check("commit without a status rollup is unchanged", m.ci_state(P8)[0], "none")
 m.graphql = graphql
 # apply order: removals before additions, ready-to-merge first
 calls = []
