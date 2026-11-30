@@ -418,7 +418,8 @@ def is_row(line, head):
             and not NOT_ROW_RE.search(line))
 
 
-_resolved = {}
+_resolved = {}  # token -> full SHA, or "" when GitHub says no such commit (kept across sweeps)
+_eq = {}  # "base|sha|head" -> True/False (kept across sweeps; only definite answers)
 _same = {}
 UNSURE = set()  # PRs with an unknown comparison: the next sweep reads them again
 _head_mb = {}
@@ -435,10 +436,12 @@ def resolve_sha(token):
         try:
             r = request("GET", f"/repos/{REPO}/commits/{token}")
             sha = r.get("sha") or ""
-            _resolved[token] = sha if re.fullmatch(r"[0-9a-f]{40}", sha) and sha.startswith(token) else None
-        except SystemExit:  # unknown, ambiguous or not reachable: fail closed
-            _resolved[token] = None
-    return _resolved[token]
+            _resolved[token] = sha if re.fullmatch(r"[0-9a-f]{40}", sha) and sha.startswith(token) else ""
+        except SystemExit as e:  # unknown, ambiguous or not reachable: fail closed
+            if not re.search(r"HTTP (404|422)", str(e)):
+                return None  # transient: do not remember
+            _resolved[token] = ""
+    return _resolved[token] or None
 
 
 def rate_low():
@@ -509,6 +512,10 @@ def same_pr_files(pr, sha, head):
     key = (pr["number"], sha, head)
     if key in _same:
         return _same[key]
+    ekey = f"{pr['baseRefName']}|{sha}|{head}"
+    if ekey in _eq:
+        _same[key] = _eq[ekey]
+        return _eq[ekey]
     res = None
     try:
         if rate_low():
@@ -519,8 +526,8 @@ def same_pr_files(pr, sha, head):
             raise Unknown("PR file list empty or truncated")
         base = urllib.request.quote(pr["baseRefName"], safe="")
         mb_then, then, _ = compare(base, sha)
-        if not then:
-            res = False  # the commit adds nothing to the base: not this PR
+        if not then or not {f["path"] for f in nodes} <= {f["filename"] for f in then}:
+            res = False  # the commit does not change every file the PR changes: not this PR
         else:
             if pr["number"] not in _head_mb:
                 mb, now_files, _ = compare(base, head)
@@ -548,6 +555,8 @@ def same_pr_files(pr, sha, head):
         res = None
         UNSURE.add(pr["number"])
     _same[key] = res
+    if res is not None:
+        _eq[ekey] = res
     return res
 
 
@@ -803,18 +812,21 @@ def main():
             state = {}
     gen = f"{VERSION}:{LOGIC}:{co_sha}"
     if state.get("_gen") != gen:
-        state = {"_gen": gen}
+        state = {"_gen": gen, "_eq": state.get("_eq", {}), "_sha": state.get("_sha", {})}
+    _eq.update(state.get("_eq") or {})
+    _resolved.update(state.get("_sha") or {})
     only = os.environ.get("PR", "").strip()
     todo = []
     if only:
         todo = [int(only)]
     else:
         after = None
-        open_now = set()
+        open_now, heads_now = set(), set()
         while True:
             d = graphql(LIST_Q, owner=owner, name=name, after=after)["repository"]["pullRequests"]
             for p in d["nodes"]:
                 open_now.add(str(p["number"]))
+                heads_now.add(p["headRefOid"])
                 roll = (((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state")
                 fp = "|".join(str(x) for x in (p["headRefOid"], p["updatedAt"], roll, p["mergeable"], p["reviewDecision"], p["isDraft"], sorted(l["name"] for l in p["labels"]["nodes"])))
                 if state.get(str(p["number"]), {}).get("fp") != fp:
@@ -823,7 +835,7 @@ def main():
             if not d["pageInfo"]["hasNextPage"]:
                 break
             after = d["pageInfo"]["endCursor"]
-        for k in [k for k in state if k != "_gen" and k not in open_now]:
+        for k in [k for k in state if not k.startswith("_") and k not in open_now]:
             del state[k]
         log(f"{REPO}: {len(open_now)} open, {len(todo)} changed since the last sweep")
     start = time.time()
@@ -880,6 +892,9 @@ def main():
             for v in state.values():
                 if isinstance(v, dict):
                     v.pop("seen", None)
+            if not only:  # keep answers for current heads, and the newest SHA lookups
+                state["_eq"] = {k: v for k, v in _eq.items() if k.rsplit("|", 1)[-1] in heads_now}
+                state["_sha"] = dict(list(_resolved.items())[-3000:])
             json.dump(state, open(state_file, "w"))
     log(f"done; {writes} writes, {failed} PRs failed")
     if only and failed:

@@ -55,7 +55,7 @@ def pr(files, body="", comments=(), checks=()):
             "comments": {"nodes": [{"body": c, "url": "c"} for c in comments]},
             "commits": {"nodes": [{"commit": {"committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {"nodes": list(checks)}}}}]}}
 def reset():
-    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear()
+    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m._eq.clear(); m.UNSURE.clear()
     for d in (TREES, BASEFILES, MBASE, AHEAD): d.clear()
     FAIL.clear()
 fails = 0
@@ -138,6 +138,11 @@ check("rename at head drops row (old path compared)", R(pr(["new.c"], body=row))
 # re-review finding 3: a PR file missing from the head listing is unknown
 reset(); TREES[H] = {"x.c": "1"}; TREES[X] = {"x.c": "1"}; BASEFILES[X] = ["f.c"]
 check("PR file missing at head -> unknown", m.same_pr_files(pr(["f.c"]), X, H), None)
+# persistent cache: definite answers reused without API calls; unknown never stored
+reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = ["f.c"]; FAIL.add("graphql")
+check("unknown not cached", (m.same_pr_files(pr(["f.c"]), X, H), len(m._eq)), (None, 0))
+reset(); m._eq[f"main|{X}|{H}"] = False; FAIL.update({"graphql", "compare"})
+check("cached answer used without calls", m.same_pr_files(pr(["f.c"]), X, H), False)
 # apply order: removals before additions, ready-to-merge first
 calls = []
 m.request = lambda method, path, body=None, tries=4: calls.append((method, path)) or {}
@@ -151,7 +156,7 @@ check("apply deletes ready-to-merge first", (order[0], "ready-to-merge" in calls
 import json, tempfile
 def run_main(prdict, statefile, tree_fail):
     reset_keep = dict(TREES), dict(BASEFILES)
-    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m.UNSURE.clear()
+    m._same.clear(); m._resolved.clear(); m._head_mb.clear(); m.RATE.clear(); m.UNSURE.clear(); m._eq.clear()
     seen = []
     def gql(q, **v):
         if "pullRequests(states:OPEN" in q:
