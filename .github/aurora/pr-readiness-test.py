@@ -6,7 +6,7 @@ Usage: python3 -I .github/aurora/pr-readiness-test.py [path to pr-readiness.py]
 import importlib.util, os, sys
 os.environ.update(REPO="o/r", GITHUB_TOKEN="x")
 spec = importlib.util.spec_from_file_location("prr", sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-readiness.py")); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-H = "a" * 40; X = "b" * 40; MB = "c" * 40; MB2 = "d" * 40
+H = "a" * 40; X = "b" * 40; MB = "c" * 40; MB2 = "d" * 40; TIP = "e" * 40; TIP2 = "f" * 40
 TREES = {}      # sha -> {path: entry} ; entry = blob text, or ("commit", oid) for a gitlink, or (blob, mode)
 BASEFILES = {}  # sha -> files changed vs base
 MBASE = {}      # sha -> merge base with the base branch
@@ -50,7 +50,7 @@ def graphql(q, **v):
     return {"repository": out}
 m.request = request; m.graphql = graphql
 def pr(files, body="", comments=(), checks=()):
-    return {"number": 1, "baseRefName": "main", "body": body, "url": "u",
+    return {"number": 1, "baseRefName": "main", "baseRefOid": TIP, "body": body, "url": "u",
             "files": {"totalCount": len(files), "nodes": [{"path": f, "changeType": "MODIFIED"} for f in files]},
             "comments": {"nodes": [{"body": c, "url": "c"} for c in comments]},
             "commits": {"nodes": [{"commit": {"committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {"nodes": list(checks)}}}}]}}
@@ -141,8 +141,19 @@ check("PR file missing at head -> unknown", m.same_pr_files(pr(["f.c"]), X, H), 
 # persistent cache: definite answers reused without API calls; unknown never stored
 reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = ["f.c"]; FAIL.add("graphql")
 check("unknown not cached", (m.same_pr_files(pr(["f.c"]), X, H), len(m._eq)), (None, 0))
-reset(); m._eq[f"main|{X}|{H}"] = False; FAIL.update({"graphql", "compare"})
+reset(); m._eq[f"{TIP}|{X}|{H}"] = False; FAIL.update({"graphql", "compare"})
 check("cached answer used without calls", m.same_pr_files(pr(["f.c"]), X, H), False)
+# App review: the cache is keyed by the base tip; a moved base is compared afresh
+reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = ["f.c"]
+p1 = pr(["f.c"])
+check("true at base tip 1", m.same_pr_files(p1, X, H), True)
+m._same.clear(); m._head_mb.clear(); MBASE[X] = MB2; MBASE[H] = MB; AHEAD[(MB2, MB)] = "behind"
+p2 = pr(["f.c"]); p2["baseRefOid"] = TIP2
+check("moved base re-evaluated (cached true not reused)", m.same_pr_files(p2, X, H), False)
+check("both answers cached under their own tips", (m._eq.get(f"{TIP}|{X}|{H}"), m._eq.get(f"{TIP2}|{X}|{H}")), (True, False))
+p3 = pr(["f.c"]); p3["baseRefOid"] = ""
+m._same.clear()
+check("missing base tip -> unknown", m.same_pr_files(p3, X, H), None)
 # apply order: removals before additions, ready-to-merge first
 calls = []
 m.request = lambda method, path, body=None, tries=4: calls.append((method, path)) or {}

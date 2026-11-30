@@ -165,7 +165,7 @@ query($owner:String!,$name:String!,$n:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$n){
       number state title body url createdAt updatedAt isDraft mergeable reviewDecision
-      headRefOid baseRefName author{login __typename}
+      headRefOid baseRefName baseRefOid author{login __typename}
       labels(first:50){nodes{name}}
       files(first:100){totalCount nodes{path changeType}}
       latestOpinionatedReviews(first:30){nodes{state author{login} authorAssociation submittedAt url commit{oid}}}
@@ -419,7 +419,7 @@ def is_row(line, head):
 
 
 _resolved = {}  # token -> full SHA, or "" when GitHub says no such commit (kept across sweeps)
-_eq = {}  # "base|sha|head" -> True/False (kept across sweeps; only definite answers)
+_eq = {}  # "base tip|sha|head" -> True/False (kept across sweeps; only definite answers)
 _same = {}
 UNSURE = set()  # PRs with an unknown comparison: the next sweep reads them again
 _head_mb = {}
@@ -512,8 +512,9 @@ def same_pr_files(pr, sha, head):
     key = (pr["number"], sha, head)
     if key in _same:
         return _same[key]
-    ekey = f"{pr['baseRefName']}|{sha}|{head}"
-    if ekey in _eq:
+    tip = pr.get("baseRefOid") or ""
+    ekey = f"{tip}|{sha}|{head}"
+    if re.fullmatch(r"[0-9a-f]{40}", tip) and ekey in _eq:
         _same[key] = _eq[ekey]
         return _eq[ekey]
     res = None
@@ -524,15 +525,19 @@ def same_pr_files(pr, sha, head):
         nodes = files.get("nodes") or []
         if not nodes or files.get("totalCount", 0) > len(nodes):
             raise Unknown("PR file list empty or truncated")
-        base = urllib.request.quote(pr["baseRefName"], safe="")
+        # Both comparisons use the resolved base tip, which is also part of
+        # the cache key: a moved base is compared afresh.
+        if not re.fullmatch(r"[0-9a-f]{40}", tip):
+            raise Unknown("base tip unknown")
+        base = tip
         mb_then, then, _ = compare(base, sha)
         if not then or not {f["path"] for f in nodes} <= {f["filename"] for f in then}:
             res = False  # the commit does not change every file the PR changes: not this PR
         else:
-            if pr["number"] not in _head_mb:
+            if (tip, head) not in _head_mb:
                 mb, now_files, _ = compare(base, head)
-                _head_mb[pr["number"]] = (mb, now_files)
-            mb_now, now_files = _head_mb[pr["number"]]
+                _head_mb[(tip, head)] = (mb, now_files)
+            mb_now, now_files = _head_mb[(tip, head)]
             if mb_then != mb_now and compare(mb_then, mb_now, files=False)[2] != "ahead":
                 res = False  # the base did not move forward (retarget or older base)
             else:
