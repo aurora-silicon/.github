@@ -154,6 +154,25 @@ check("both answers cached under their own tips", (m._eq.get(f"{TIP}|{X}|{H}"), 
 p3 = pr(["f.c"]); p3["baseRefOid"] = ""
 m._same.clear()
 check("missing base tip -> unknown", m.same_pr_files(p3, X, H), None)
+# readiness reads every check context of the head, not only the first 100
+def CRn(n, c): return {"__typename": "CheckRun", "name": n, "status": "COMPLETED", "conclusion": c, "detailsUrl": "d", "startedAt": "T"}
+pages = [[CRn(f"ok{i}", "SUCCESS") for i in range(100)], [CRn("late-fail", "FAILURE")]]
+def gq(q, **v):
+    assert "contexts(first:100,after:$after)" in q and v["oid"] == "c" * 40
+    return {"repository": {"object": {"statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": pages[1]}}}}}
+m.graphql = gq
+P = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {
+    "pageInfo": {"hasNextPage": True, "endCursor": "X"}, "nodes": list(pages[0])}}}}]}}
+m.more_contexts("o", "r", P)
+check("failure on page 2 is seen", m.ci_state(P)[0], "failing")
+def gq_inf(q, **v):
+    return {"repository": {"object": {"statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": True, "endCursor": "Y"}, "nodes": [CRn("x", "SUCCESS")]}}}}}
+m.graphql = gq_inf
+P2 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {
+    "pageInfo": {"hasNextPage": True, "endCursor": "X"}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
+m.more_contexts("o", "r", P2)
+check("more than 1000 contexts reads as pending", m.ci_state(P2)[0], "pending")
+m.graphql = graphql
 # apply order: removals before additions, ready-to-merge first
 calls = []
 m.request = lambda method, path, body=None, tries=4: calls.append((method, path)) or {}
