@@ -214,7 +214,11 @@ def more_contexts(owner, name, pr):
     commit = (((pr or {}).get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
     roll = commit.get("statusCheckRollup") or {}
     ctx = roll.get("contexts") or {}
-    page = ctx.get("pageInfo") or {}
+    page = ctx.get("pageInfo")
+    if page is not None and not isinstance(page.get("hasNextPage"), bool):
+        ctx["truncated"] = True  # first page without a page flag
+        return
+    page = page or {}
     pages = 1
     while page.get("hasNextPage"):
         if pages >= MAX_CONTEXT_PAGES:
@@ -226,8 +230,9 @@ def more_contexts(owner, name, pr):
             return
         nxt = graphql(q, owner=owner, name=name, oid=commit["oid"], after=page["endCursor"])
         c = ((((nxt.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts"))
-        if not isinstance(c, dict) or not isinstance(c.get("nodes"), list) or not isinstance(c.get("pageInfo"), dict):
-            ctx["truncated"] = True  # null commit, rollup or page: CI stays pending
+        if (not isinstance(c, dict) or not isinstance(c.get("nodes"), list) or not isinstance(c.get("pageInfo"), dict)
+                or not isinstance(c["pageInfo"].get("hasNextPage"), bool)):
+            ctx["truncated"] = True  # null commit, rollup, page or page flag: CI stays pending
             return
         ctx["nodes"] = (ctx.get("nodes") or []) + c["nodes"]
         page = c["pageInfo"]

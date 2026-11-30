@@ -183,6 +183,16 @@ P4 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedD
     "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
 m.more_contexts("o", "r", P4)
 check("next page without a cursor reads as pending", m.ci_state(P4)[0], "pending")
+for name, pi in (("empty pageInfo", {}), ("null hasNextPage", {"hasNextPage": None, "endCursor": "Z"})):
+    m.graphql = lambda q, _p=pi, **v: {"repository": {"object": {"statusCheckRollup": {"contexts": {"pageInfo": _p, "nodes": []}}}}}
+    P5 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {
+        "pageInfo": {"hasNextPage": True, "endCursor": "X"}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
+    m.more_contexts("o", "r", P5)
+    check(f"green first page + {name} on page 2 reads as pending", m.ci_state(P5)[0], "pending")
+P6 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {
+    "pageInfo": {}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
+m.more_contexts("o", "r", P6)
+check("first page with an empty pageInfo reads as pending", m.ci_state(P6)[0], "pending")
 m.graphql = graphql
 # apply order: removals before additions, ready-to-merge first
 calls = []
