@@ -171,27 +171,73 @@ query($owner:String!,$name:String!,$n:Int!){
       latestOpinionatedReviews(first:30){nodes{state author{login} authorAssociation submittedAt url commit{oid}}}
       reviews(last:30){nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}
       comments(last:100){totalCount nodes{databaseId body url author{login} authorAssociation createdAt}}
-      commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{
+      commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){
+        pageInfo{hasNextPage endCursor} nodes{CTX_NODES}}}}}}}}}
+"""
+# The rest of a head's check contexts, 100 at a time (heads with re-runs and twin events pass 100).
+MORE_Q = """
+query($owner:String!,$name:String!,$oid:GitObjectID!,$after:String){
+  repository(owner:$owner,name:$name){object(oid:$oid){... on Commit{statusCheckRollup{
+    contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{CTX_NODES}}}}}}}
+"""
+CTX_NODES = """
         __typename
         ... on CheckRun{name status conclusion detailsUrl startedAt CHECK_SUITE}
-        ... on StatusContext{context state targetUrl}}}}}}}}}}
-"""
+        ... on StatusContext{context state targetUrl}"""
 CHECK_SUITE = "checkSuite{app{databaseId} workflowRun{workflow{resourcePath}}}"
-DETAIL_Q_FULL = DETAIL_Q.replace("CHECK_SUITE", CHECK_SUITE)
-DETAIL_Q_BASIC = DETAIL_Q.replace(" CHECK_SUITE", "")
+MAX_CONTEXT_PAGES = 10  # 1000 contexts; beyond that the CI row is "pending" (never read as passed)
+DETAIL_Q_FULL = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
+DETAIL_Q_BASIC = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
+MORE_Q_FULL = MORE_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
+MORE_Q_BASIC = MORE_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
 full_checks = [True]  # False once the token cannot read workflow runs
 
 
 def detail(owner, name, n):
+    d = None
     if full_checks[0]:
         try:
-            return graphql(DETAIL_Q_FULL, owner=owner, name=name, n=n)
+            d = graphql(DETAIL_Q_FULL, owner=owner, name=name, n=n)
         except SystemExit as e:
             if "workflowRun" not in str(e) and "not accessible" not in str(e).lower():
                 raise
             log(f"::notice::check suite identity not readable ({e}); cancelled checks are never superseded")
             full_checks[0] = False
-    return graphql(DETAIL_Q_BASIC, owner=owner, name=name, n=n)
+    if d is None:
+        d = graphql(DETAIL_Q_BASIC, owner=owner, name=name, n=n)
+    more_contexts(owner, name, (d.get("repository") or {}).get("pullRequest"))
+    return d
+
+
+def more_contexts(owner, name, pr):
+    """Read every check context of the head, not only the first 100."""
+    commit = (((pr or {}).get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
+    roll = commit.get("statusCheckRollup") or {}
+    ctx = roll.get("contexts") or {}
+    if not roll.get("contexts"):
+        return  # no status rollup at all: nothing to page
+    page = ctx.get("pageInfo")
+    if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
+        ctx["truncated"] = True  # contexts without page metadata: never read the prefix as the whole list
+        return
+    pages = 1
+    while page.get("hasNextPage"):
+        if pages >= MAX_CONTEXT_PAGES:
+            ctx["truncated"] = True
+            return
+        q = MORE_Q_FULL if full_checks[0] else MORE_Q_BASIC
+        if not commit.get("oid") or not page.get("endCursor"):
+            ctx["truncated"] = True  # cannot continue: never read the prefix as the whole list
+            return
+        nxt = graphql(q, owner=owner, name=name, oid=commit["oid"], after=page["endCursor"])
+        c = ((((nxt.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts"))
+        if (not isinstance(c, dict) or not isinstance(c.get("nodes"), list) or not isinstance(c.get("pageInfo"), dict)
+                or not isinstance(c["pageInfo"].get("hasNextPage"), bool)):
+            ctx["truncated"] = True  # null commit, rollup, page or page flag: CI stays pending
+            return
+        ctx["nodes"] = (ctx.get("nodes") or []) + c["nodes"]
+        page = c["pageInfo"]
+        pages += 1
 
 
 # ---------------------------------------------------------------- body parsing
@@ -353,6 +399,8 @@ def ci_state(pr):
     nodes = (((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {})
     ctx = (nodes.get("contexts") or {}).get("nodes") or []
     failing, pending, passed = [], [], 0
+    if (nodes.get("contexts") or {}).get("truncated"):
+        pending.append(f"more than {len(ctx)} checks at this head (not all read)")
     # A cancelled run is not a verdict on the code. It is superseded when
     # the same job (same app, same workflow file, same check name) started
     # later and passed at this head: a re-run, or a pr-text run cancelled by
