@@ -643,27 +643,34 @@ def _kunit_globs(base):
 
 
 def full_attempt_verdict(runs, jobs_of, suites):
-    """runs: workflow runs of apple-build-kunit.yml for one head (dicts with id, created_at, run_attempt, conclusion).
-    jobs_of(run) -> that run's latest-attempt jobs (dicts with name, status, conclusion).
-    The newest run that ran every suite (16 non-skipped 'KUnit <suite>' jobs) decides; older runs never count,
-    and a newer narrow run with a failed suite blocks. Returns (True|False, why)."""
+    """runs: workflow runs of apple-build-kunit.yml for one head (id, created_at, run_attempt, status, conclusion).
+    jobs_of(run) -> that run's latest-attempt jobs (name, status, conclusion).
+    Newest first: a run that ran every suite (all 'KUnit <suite>' jobs present, not skipped) decides. A run is
+    passed over only when it is positively narrow: completed (success or failure, not cancelled), its 'KUnit plan'
+    job succeeded, and every KUnit job it has finished. Skipped event twins are ignored. Any other run (queued,
+    running, cancelled, or of unknown scope) blocks: an older pass never stands behind it. Returns (True|False, why)."""
     newer_fail = []
     for run in sorted(runs, key=lambda r: (r["created_at"], r.get("run_attempt", 1)), reverse=True):
         if run.get("conclusion") == "skipped":
             continue  # the event twin that did not run
-        ks = {}
-        for j in jobs_of(run):
-            if j["name"].startswith("KUnit ") and j["name"][6:] in suites and j.get("conclusion") != "skipped":
-                ks[j["name"][6:]] = j.get("conclusion") or j.get("status")
-        if len(ks) < len(suites):
-            newer_fail += [f"{s}={c}" for s, c in ks.items() if c in ("failure", "timed_out", "startup_failure")]
-            continue  # narrow or not started: not a full attempt
-        bad = [f"{s}={ks[s]}" for s in suites if ks[s] != "success"]
-        if bad:
-            return False, f"newest full attempt (run {run['id']}) not green: " + " ".join(bad[:6])
-        if newer_fail:
-            return False, "a newer narrow run failed: " + " ".join(newer_fail[:6])
-        return True, f"full attempt run {run['id']} passed all {len(suites)} suites"
+        if run.get("status") not in (None, "completed"):
+            return False, f"a newer KUnit attempt (run {run['id']}) is still {run.get('status')}"
+        jobs = jobs_of(run)
+        ks = {j["name"][6:]: (j.get("conclusion") or j.get("status")) for j in jobs
+              if j["name"].startswith("KUnit ") and j["name"][6:] in suites and j.get("conclusion") != "skipped"}
+        if len(ks) == len(suites):
+            bad = [f"{s}={ks[s]}" for s in suites if ks[s] != "success"]
+            if bad:
+                return False, f"newest full attempt (run {run['id']}) not green: " + " ".join(bad[:6])
+            if newer_fail:
+                return False, "a newer narrow run failed: " + " ".join(newer_fail[:6])
+            return True, f"full attempt run {run['id']} passed all {len(suites)} suites"
+        plan_ok = any(j["name"] == "KUnit plan" and j.get("conclusion") == "success" for j in jobs)
+        finished = all(c in ("success", "failure", "timed_out") for c in ks.values())
+        if run.get("conclusion") in ("success", "failure") and plan_ok and finished:
+            newer_fail += [f"{s}={c}" for s, c in ks.items() if c != "success"]
+            continue  # positively narrow: does not decide, but its failures block
+        return False, f"KUnit attempt run {run['id']} is incomplete ({run.get('conclusion')}, {len(ks)}/{len(suites)} suites)"
     return False, "no full KUnit attempt at this head yet"
 
 
