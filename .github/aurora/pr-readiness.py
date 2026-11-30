@@ -420,6 +420,7 @@ def is_row(line, head):
 
 _resolved = {}
 _same = {}
+UNSURE = set()  # PRs with an unknown comparison: the next sweep reads them again
 _head_mb = {}
 COMPARE_MAX = 300  # the compare API lists at most 300 files
 
@@ -545,6 +546,7 @@ def same_pr_files(pr, sha, head):
     except Unknown as e:
         log(f"#{pr['number']}: equivalence {short(sha)}..{short(head)} unknown: {e}")
         res = None
+        UNSURE.add(pr["number"])
     _same[key] = res
     return res
 
@@ -870,7 +872,9 @@ def main():
                 # Labels we just wrote change the fingerprint; record the
                 # listing fingerprint with our labels so the next sweep
                 # does not re-read an unchanged PR.
-                st["fp"] = st["seen"] if not only else ""
+                # A PR with an unknown comparison stays eligible, so it is
+                # compared again once the API answers.
+                st["fp"] = st["seen"] if not only and n not in UNSURE else ""
     finally:
         if state_file:
             for v in state.values():
