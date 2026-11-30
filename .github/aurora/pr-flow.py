@@ -43,6 +43,7 @@ import argparse
 import datetime as dt
 import fcntl
 import importlib.util
+import base64
 import json
 import os
 import re
@@ -51,6 +52,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -584,11 +586,109 @@ def approved_at_head(ev):
     return any(r["state"] == "APPROVED" and r.get("oid") == ev["head"] for r in ev["reviews"].values())
 
 
+# ---------------------------------------------------------------- linux KUnit full matrix
+# linux#3675 runs only the touched KUnit suites on unapproved PRs. Before arming or merging a linux
+# PR that touches apple-build-kunit.yml's paths, every suite must have passed at the head; until
+# then an approved PR gets the kunit-full label (from our token, so the label starts the full run).
+KUNIT_REPO = "linux"
+KUNIT_WF = ".github/workflows/apple-build-kunit.yml"
+KUNIT_SUITES = ["ane-boot", "ane-pm", "dcp-fabric", "dcp-topology", "asahi", "spi-hid-apple", "avd", "ave", "isp",
+                "jpeg", "prores", "scaler", "macsmc", "clpc", "apple-spmi-nvmem", "trusted-keys"]
+_kunit = {}  # (n, head) -> (True | False | None, why), this run only
+_kunit_paths = {}  # base branch -> [compiled globs]
+
+
+def _glob_re(g):
+    """GitHub paths-filter glob -> regex (** any depth, * within a segment)."""
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif g.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif g[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif g[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(g[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def _kunit_globs(base):
+    """The pull_request_target paths of the KUnit workflow on the PR's base branch."""
+    if base not in _kunit_paths:
+        r = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/contents/{KUNIT_WF}?ref={urllib.parse.quote(base, safe='')}")
+        text = base64.b64decode(r["content"]).decode()
+        paths, block, inpaths = [], False, False
+        for line in text.splitlines():
+            if re.match(r"^  pull_request_target:", line):
+                block = True
+                continue
+            if block and re.match(r"^  \S", line):
+                break  # next trigger
+            if block and re.match(r"^    paths:", line):
+                inpaths = True
+                continue
+            if inpaths:
+                m = re.match(r"^      - +['\"]?([^'\"]+)['\"]? *$", line)
+                if m:
+                    paths.append(m.group(1))
+                elif re.match(r"^    \S", line):
+                    inpaths = False
+        if not paths:
+            raise RuntimeError(f"no pull_request_target paths in {KUNIT_WF}@{base}")
+        _kunit_paths[base] = [_glob_re(g) for g in paths]
+    return _kunit_paths[base]
+
+
+def kunit_proven(ev):
+    """(True, why): no KUnit path touched, or every suite passed at the head; (False, why): not yet;
+    (None, why): cannot tell. Only linux; anything but True keeps the PR from being armed or merged."""
+    if ev["repo"] != KUNIT_REPO:
+        return True, ""
+    key = (ev["n"], ev["head"])
+    if key in _kunit:
+        return _kunit[key]
+    try:
+        files = []
+        for page in range(1, 31):
+            got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/pulls/{ev['n']}/files?per_page=100&page={page}")
+            files += [f["filename"] for f in got] + [f["previous_filename"] for f in got if f.get("previous_filename")]
+            if len(got) < 100:
+                break
+        else:
+            raise RuntimeError("3000+ changed files")
+        globs = _kunit_globs(ev["base"])
+        if not any(g.match(f) for f in files for g in globs):
+            res = (True, "no KUnit path")
+        else:
+            seen = {}
+            for page in range(1, 21):
+                got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/commits/{ev['head']}/check-runs?per_page=100&page={page}")["check_runs"]
+                for c in got:
+                    m = re.fullmatch(r"KUnit (.+)", c["name"])
+                    if m and m.group(1) in KUNIT_SUITES:
+                        seen.setdefault(m.group(1), set()).add(c["conclusion"] or c["status"])
+                if len(got) < 100:
+                    break
+            else:
+                raise RuntimeError("2000+ check runs")
+            miss = [s for s in KUNIT_SUITES if "success" not in seen.get(s, set())]
+            res = (True, "all KUnit suites passed") if not miss else (False, "KUnit full matrix not proven: " + " ".join(miss[:6]))
+    except (RuntimeError, KeyError, ValueError) as e:
+        res = (None, f"KUnit full matrix unknown ({e})")
+    _kunit[key] = res
+    return res
+
+
 def can_arm(ev):
     """Everything but the approval holds, and auto-merge exists for this repo."""
     if f"{ev['repo']}#{ev['n']}" in HOLDS:
         return False
-    return (not ev["private"] and not ev["blockers"] and not ev.get("manual")) and ev["ci"] in ("ok", "none")
+    if not ((not ev["private"] and not ev["blockers"] and not ev.get("manual")) and ev["ci"] in ("ok", "none")):
+        return False
+    return kunit_proven(ev)[0] is True  # last: only asked when everything else holds
 
 
 ARMED_PER_REPO = {}  # serial repo -> PRs armed by pr-flow kept this run (the oldest)
@@ -623,6 +723,11 @@ def _merge_actions(ev, st, merged_log):
     if not ev["auto"] and armed:
         st.pop("armed", None)  # someone disarmed it, or GitHub did after a push
     if not can_arm(ev):
+        kf = _kunit.get((ev["n"], ev["head"]))
+        if (kf and kf[0] is False and "kunit-full" not in ev["labels"]
+                and (ev["decision"] == "APPROVED" or approved_at_head(ev))):
+            write("label", f"{key} (kunit-full: {kf[1]})", lambda: call(
+                "POST", f"/repos/{ORG}/{ev['repo']}/issues/{ev['n']}/labels", {"labels": ["kunit-full"]}, kind="write"))
         return
     serial = ev["repo"] in CFG.get("serial_repos", [])
     if repo_actions.get(ev["repo"], 0) >= CFG.get("merges_per_repo_per_run", 1):
