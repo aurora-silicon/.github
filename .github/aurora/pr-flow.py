@@ -557,8 +557,34 @@ def _kunit_globs(base):
     return _kunit_paths[base]
 
 
+def full_attempt_verdict(runs, jobs_of, suites):
+    """runs: workflow runs of apple-build-kunit.yml for one head (dicts with id, created_at, run_attempt, conclusion).
+    jobs_of(run) -> that run's latest-attempt jobs (dicts with name, status, conclusion).
+    The newest run that ran every suite (16 non-skipped 'KUnit <suite>' jobs) decides; older runs never count,
+    and a newer narrow run with a failed suite blocks. Returns (True|False, why)."""
+    newer_fail = []
+    for run in sorted(runs, key=lambda r: (r["created_at"], r.get("run_attempt", 1)), reverse=True):
+        if run.get("conclusion") == "skipped":
+            continue  # the event twin that did not run
+        ks = {}
+        for j in jobs_of(run):
+            if j["name"].startswith("KUnit ") and j["name"][6:] in suites and j.get("conclusion") != "skipped":
+                ks[j["name"][6:]] = j.get("conclusion") or j.get("status")
+        if len(ks) < len(suites):
+            newer_fail += [f"{s}={c}" for s, c in ks.items() if c in ("failure", "timed_out", "startup_failure")]
+            continue  # narrow or not started: not a full attempt
+        bad = [f"{s}={ks[s]}" for s in suites if ks[s] != "success"]
+        if bad:
+            return False, f"newest full attempt (run {run['id']}) not green: " + " ".join(bad[:6])
+        if newer_fail:
+            return False, "a newer narrow run failed: " + " ".join(newer_fail[:6])
+        return True, f"full attempt run {run['id']} passed all {len(suites)} suites"
+    return False, "no full KUnit attempt at this head yet"
+
+
 def kunit_proven(ev):
-    """(True, why): no KUnit path touched, or every suite passed at the head; (False, why): not yet;
+    """(True, why): no KUnit path touched, or the newest full attempt of the KUnit workflow at the head
+    passed every suite (older passes never count); (False, why): not yet;
     (None, why): cannot tell. Only linux; anything but True keeps the PR from being armed or merged."""
     if ev["repo"] != KUNIT_REPO:
         return True, ""
@@ -578,19 +604,26 @@ def kunit_proven(ev):
         if not any(g.match(f) for f in files for g in globs):
             res = (True, "no KUnit path")
         else:
-            seen = {}
-            for page in range(1, 21):
-                got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/commits/{ev['head']}/check-runs?per_page=100&page={page}")["check_runs"]
-                for c in got:
-                    m = re.fullmatch(r"KUnit (.+)", c["name"])
-                    if m and m.group(1) in KUNIT_SUITES:
-                        seen.setdefault(m.group(1), set()).add(c["conclusion"] or c["status"])
+            runs = []
+            for page in range(1, 4):
+                got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/actions/workflows/{KUNIT_WF.rsplit('/', 1)[1]}/runs"
+                                  f"?head_sha={ev['head']}&per_page=100&page={page}")["workflow_runs"]
+                runs += got
                 if len(got) < 100:
                     break
             else:
-                raise RuntimeError("2000+ check runs")
-            miss = [s for s in KUNIT_SUITES if "success" not in seen.get(s, set())]
-            res = (True, "all KUnit suites passed") if not miss else (False, "KUnit full matrix not proven: " + " ".join(miss[:6]))
+                raise RuntimeError("300+ workflow runs for one head")
+
+            def jobs_of(r):
+                out = []
+                for page in range(1, 4):
+                    got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/actions/runs/{r['id']}/jobs?filter=latest&per_page=100&page={page}")["jobs"]
+                    out += got
+                    if len(got) < 100:
+                        return out
+                raise RuntimeError(f"300+ jobs in run {r['id']}")
+            ok, why = full_attempt_verdict(runs, jobs_of, KUNIT_SUITES)
+            res = (True, why) if ok else (False, "KUnit full matrix not proven: " + why)
     except (RuntimeError, KeyError, ValueError) as e:
         res = (None, f"KUnit full matrix unknown ({e})")
     _kunit[key] = res
