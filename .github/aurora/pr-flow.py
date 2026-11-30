@@ -662,6 +662,8 @@ def full_attempt_verdict(runs, jobs_of, suites):
             bad = [f"{s}={ks[s]}" for s in suites if ks[s] != "success"]
             if bad:
                 return False, f"newest full attempt (run {run['id']}) not green: " + " ".join(bad[:6])
+            if run.get("conclusion") != "success":
+                return False, f"newest full attempt (run {run['id']}) concluded {run.get('conclusion')}"
             if newer_fail:
                 return False, "a newer narrow run failed: " + " ".join(newer_fail[:6])
             return True, f"full attempt run {run['id']} passed all {len(suites)} suites"
