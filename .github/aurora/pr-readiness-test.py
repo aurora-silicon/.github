@@ -172,6 +172,17 @@ P2 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedD
     "pageInfo": {"hasNextPage": True, "endCursor": "X"}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
 m.more_contexts("o", "r", P2)
 check("more than 1000 contexts reads as pending", m.ci_state(P2)[0], "pending")
+for name, resp in (("null commit", {"repository": {"object": None}}), ("null rollup", {"repository": {"object": {"statusCheckRollup": None}}}),
+                   ("no pageInfo", {"repository": {"object": {"statusCheckRollup": {"contexts": {"nodes": []}}}}})):
+    m.graphql = lambda q, _r=resp, **v: _r
+    P3 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {
+        "pageInfo": {"hasNextPage": True, "endCursor": "X"}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
+    m.more_contexts("o", "r", P3)
+    check(f"green first page + {name} on page 2 reads as pending", m.ci_state(P3)[0], "pending")
+P4 = {"url": "u", "commits": {"nodes": [{"commit": {"oid": "c" * 40, "committedDate": "2026-01-01T00:00:00Z", "statusCheckRollup": {"contexts": {
+    "pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": [CRn("a", "SUCCESS")]}}}}]}}
+m.more_contexts("o", "r", P4)
+check("next page without a cursor reads as pending", m.ci_state(P4)[0], "pending")
 m.graphql = graphql
 # apply order: removals before additions, ready-to-merge first
 calls = []

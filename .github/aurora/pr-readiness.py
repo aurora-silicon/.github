@@ -221,10 +221,16 @@ def more_contexts(owner, name, pr):
             ctx["truncated"] = True
             return
         q = MORE_Q_FULL if full_checks[0] else MORE_Q_BASIC
+        if not commit.get("oid") or not page.get("endCursor"):
+            ctx["truncated"] = True  # cannot continue: never read the prefix as the whole list
+            return
         nxt = graphql(q, owner=owner, name=name, oid=commit["oid"], after=page["endCursor"])
-        c = ((((nxt.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts") or {})
-        ctx["nodes"] = (ctx.get("nodes") or []) + (c.get("nodes") or [])
-        page = c.get("pageInfo") or {}
+        c = ((((nxt.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts"))
+        if not isinstance(c, dict) or not isinstance(c.get("nodes"), list) or not isinstance(c.get("pageInfo"), dict):
+            ctx["truncated"] = True  # null commit, rollup or page: CI stays pending
+            return
+        ctx["nodes"] = (ctx.get("nodes") or []) + c["nodes"]
+        page = c["pageInfo"]
         pages += 1
 
 
