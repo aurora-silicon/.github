@@ -1,5 +1,8 @@
 name: pr-readiness-selftest
 
+# Runs the pr-readiness tests (mocked API, no network, no token) so a change
+# to the org-wide readiness bot fails here first.
+
 on:
   pull_request:
     paths:
@@ -22,4 +25,4 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: python3 .github/aurora/pr-readiness-test.py
+      - run: python3 -I .github/aurora/pr-readiness-test.py 2>/dev/null
