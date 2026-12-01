@@ -4,8 +4,10 @@
 # its files: the body has the two lines of agent-guidelines
 # policy/pr-structure.md that CI enforces ('Tested:' and 'Risk:' with the
 # door and the Macs), and the title, body and the author's own commit
-# messages carry no AI attribution lines. Pull requests created before
-# STRUCTURE_SINCE, and drafts, get the findings as warnings only.
+# messages, and the lines the PR adds to patch files (*.patch, *.diff),
+# carry no AI attribution lines. Pull requests created before
+# STRUCTURE_SINCE, and drafts, get the structure findings as warnings
+# only; AI attribution fails on every ready pull request, whatever its age.
 #
 # Usage: pr-text.sh
 #
@@ -17,6 +19,8 @@
 #                       (default 2026-11-25T00:00:00Z)
 #   COMMITS_FILE        the author's commit messages, each starting with a
 #                       line "commit <sha>"
+#   PATCH_LINES_FILE    lines the PR adds to *.patch/*.diff files, each as
+#                       "<path>: <line>" (optional)
 #
 # Self-test: bash .github/aurora/pr-text-test.sh
 set -u -o pipefail
@@ -29,6 +33,8 @@ STRUCTURE_DOC=https://github.com/aurora-silicon/agent-guidelines/blob/main/polic
 # bot addresses count, so "Co-authored-by: Claude Dupont" passes.
 AI_NAME='(claude (opus|sonnet|haiku|fable|code)|chatgpt|gpt-[0-9]|github copilot|copilot|openai codex|codex|gemini( [0-9]| code| cli)|cursor agent|devin-ai|@anthropic\.com|@openai\.com|noreply@anthropic|\[bot\]@)'
 ATTRIB_RE="^[[:space:]>*_-]*(assisted-by[[:space:]]*:|(co-authored-by|co-developed-by|signed-off-by|reviewed-by|tested-by)[[:space:]]*:.*$AI_NAME|generated (with|by) .*(claude|codex|chatgpt|gpt|gemini|copilot|llm|cursor|an? ai\\b))|claude\\.ai/(code|chat|share)|chatgpt\\.com/(share|c)/|claude-session|🤖"
+# A trailer folded into a sentence ("Fixed. Assisted-by: LLM (X)").
+INLINE_RE="assisted-by[[:space:]]*:[[:space:]]*(llm|ai\\b|$AI_NAME|antigravity|gemini|claude|gpt)"
 
 # strip_html_comments: stdin -> stdout without <!-- ... --> (multi-line).
 strip_html_comments() {
@@ -66,7 +72,7 @@ pr_field() {
 }
 
 pr_text() {
-	local body title enforce=1 errs=() tested risk macs line f
+	local body title enforce=1 errs=() attrib=() tested risk macs line f
 	title=${PR_TITLE:-}
 	body=$(printf '%s' "${PR_BODY:-}" | tr -d '\r' | strip_html_comments)
 	if [ "${PR_DRAFT:-false}" = true ]; then enforce=0; fi
@@ -87,31 +93,51 @@ pr_text() {
 			errs+=("Risk: add which Macs it can affect after the door, e.g. 'two-way · M1, M2' or 'two-way · all Macs' or 'two-way · none (no runtime change)'.")
 	fi
 
-	# Attribution: title, body and the author's own commits. Carried
-	# third-party commits are not in COMMITS_FILE.
+	# Attribution: title, body, the author's own commits and the lines the
+	# PR adds to patch files. Carried third-party commits are not in
+	# COMMITS_FILE.
 	while IFS= read -r line; do
-		errs+=("AI attribution in the title: '$line'. Remove it.")
-	done < <(printf '%s\n' "$title" | grep -i -E "$ATTRIB_RE" || true)
+		attrib+=("AI attribution in the title: '$line'. Remove it.")
+	done < <(printf '%s\n' "$title" | grep -i -E "$ATTRIB_RE|$INLINE_RE" || true)
 	while IFS= read -r line; do
-		errs+=("AI attribution in the PR body: '$line'. Delete this line.")
-	done < <(printf '%s\n' "$body" | strip_code | grep -i -E "$ATTRIB_RE" || true)
+		attrib+=("AI attribution in the PR body: '$line'. Delete this line.")
+	done < <(printf '%s\n' "$body" | strip_code | grep -i -E "$ATTRIB_RE|$INLINE_RE" || true)
 	if [ -n "${COMMITS_FILE:-}" ] && [ -s "$COMMITS_FILE" ]; then
 		while IFS= read -r line; do
-			errs+=("AI attribution in commit ${line%%: *}: '${line#*: }'. Commits carry the human author and Signed-off-by only: amend it if the branch is yours alone, else recreate the commit without the line on a new branch and open a new PR (never force-push a shared branch).")
+			attrib+=("AI attribution in commit ${line%%: *}: '${line#*: }'. Commits carry the human author and Signed-off-by only: amend it if the branch is yours alone, else recreate the commit without the line on a new branch and open a new PR (never force-push a shared branch).")
 		done < <(awk '/^commit [0-9a-f]+$/ { c = substr($2, 1, 12); next } { print c ": " $0 }' "$COMMITS_FILE" |
-			grep -i -E "^[0-9a-f]*: ${ATTRIB_RE#^}" || true)
+			grep -i -E "^[0-9a-f]*: (${ATTRIB_RE#^}|.*$INLINE_RE)" || true)
+	fi
+	if [ -n "${PATCH_LINES_FILE:-}" ] && [ -s "$PATCH_LINES_FILE" ]; then
+		# A shipped patch keeps its own header: '+Assisted-by:' inside the
+		# file is as public as a commit trailer.
+		while IFS= read -r line; do
+			attrib+=("AI attribution added to ${line%%: *}: '${line#*: }'. Delete the line from the patch file.")
+		done < <(sed -E 's/^([^:]*): [+]?/\1: /' "$PATCH_LINES_FILE" |
+			grep -i -E "^[^:]*: (${ATTRIB_RE#^}|.*$INLINE_RE)" || true)
 	fi
 
-	if [ ${#errs[@]} -eq 0 ]; then
+	if [ ${#errs[@]} -eq 0 ] && [ ${#attrib[@]} -eq 0 ]; then
 		log "PR text follows $STRUCTURE_DOC"
 		return 0
+	fi
+	if [ "$enforce" = 1 ]; then
+		errs+=(${attrib[@]+"${attrib[@]}"})
+		attrib=()
+	fi
+	if [ "${PR_DRAFT:-false}" != true ] && [ ${#attrib[@]} -gt 0 ]; then
+		# The AI-attribution ban (2026-11-24) applies to every ready PR.
+		for f in ${errs[@]+"${errs[@]}"}; do printf '::warning title=PR text::%s\n' "$f"; done
+		for f in "${attrib[@]}"; do printf '::error title=PR text::%s\n' "$f"; done
+		log "AI attribution fails on every ready pull request. Guide: $STRUCTURE_DOC"
+		return 1
 	fi
 	if [ "$enforce" = 1 ]; then
 		for f in "${errs[@]}"; do printf '::error title=PR text::%s\n' "$f"; done
 		log "Edit the PR description; the check re-runs on every edit. Guide: $STRUCTURE_DOC"
 		return 1
 	fi
-	for f in "${errs[@]}"; do printf '::warning title=PR text::%s\n' "$f"; done
+	for f in ${errs[@]+"${errs[@]}"} ${attrib[@]+"${attrib[@]}"}; do printf '::warning title=PR text::%s\n' "$f"; done
 	log "Warnings only (draft, or opened before ${STRUCTURE_SINCE:-2026-11-25T00:00:00Z}). Guide: $STRUCTURE_DOC"
 	return 0
 }
