@@ -502,9 +502,9 @@ def approved_at_head(ev):
 
 
 # ---------------------------------------------------------------- linux KUnit full matrix
-# linux#3675 runs only the touched KUnit suites on unapproved PRs. Before arming or merging a linux
-# PR that touches apple-build-kunit.yml's paths, every suite must have passed at the head; until
-# then an approved PR gets the kunit-full label (from our token, so the label starts the full run).
+# linux#3738 plans the touched KUnit suites per PR. Before arming or merging a linux
+# PR that touches apple-build-kunit.yml's paths, the newest planned (or full) run at the head must be green; only
+# when no run exists at the head does an approved PR get the kunit-full label (12-01 merge bar).
 KUNIT_REPO = "linux"
 KUNIT_WF = ".github/workflows/apple-build-kunit.yml"
 KUNIT_SUITES = ["ane-boot", "ane-pm", "dcp-fabric", "dcp-topology", "asahi", "spi-hid-apple", "avd", "ave", "isp",
@@ -585,10 +585,17 @@ def full_attempt_verdict(runs, jobs_of, suites):
         plan_ok = any(j["name"] == "KUnit plan" and j.get("conclusion") == "success" for j in jobs)
         finished = all(c in ("success", "failure", "timed_out") for c in ks.values())
         if run.get("conclusion") in ("success", "failure") and plan_ok and finished:
-            newer_fail += [f"{s}={c}" for s, c in ks.items() if c != "success"]
-            continue  # positively narrow: does not decide, but its failures block
+            bad = [f"{s}={c}" for s, c in ks.items() if c != "success"]
+            # 12-01 merge bar (COMMON-RULES 14:01): the fast gate is build + touched-area tests. The newest
+            # complete planned run at the head, with every suite it selected green, proves KUnit.
+            if not bad and not newer_fail and ks and run.get("conclusion") == "success":
+                return True, f"planned run {run['id']} passed its {len(ks)} selected suite(s)"
+            newer_fail += bad
+            continue  # positively narrow and red, or narrow with nothing run: its failures block
         return False, f"KUnit attempt run {run['id']} is incomplete ({run.get('conclusion')}, {len(ks)}/{len(suites)} suites)"
-    return False, "no full KUnit attempt at this head yet"
+    if newer_fail:
+        return False, "the newest planned run failed: " + " ".join(newer_fail[:6])
+    return False, "no KUnit attempt at this head yet"
 
 
 def kunit_proven(ev):
@@ -679,7 +686,8 @@ def _merge_actions(ev, st, merged_log):
         st.pop("armed", None)  # someone disarmed it, or GitHub did after a push
     if not can_arm(ev):
         kf = _kunit.get((ev["n"], ev["head"]))
-        if (kf and kf[0] is False and "kunit-full" not in ev["labels"]
+        # Only start the full matrix when no KUnit run exists at the head at all (12-01: planned runs suffice).
+        if (kf and kf[0] is False and kf[1].endswith("no KUnit attempt at this head yet") and "kunit-full" not in ev["labels"]
                 and (ev["decision"] == "APPROVED" or approved_at_head(ev))):
             write("label", f"{key} (kunit-full: {kf[1]})", lambda: call(
                 "POST", f"/repos/{ORG}/{ev['repo']}/issues/{ev['n']}/labels", {"labels": ["kunit-full"]}, kind="write"))
