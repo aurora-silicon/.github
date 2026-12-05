@@ -142,9 +142,12 @@ for label, value in (
     ("queued", f"J615 {H[:8]} smoke queued."),
     ("partial failure", f"J615 {H[:8]} boot passed. Smoke failed."),
     ("section caption", f"**Tested:** J615 {H[:8]} smoke."),
+    ("zero-numerator pass", f"J615 {H[:8]}: passed 0/3 deep-sleep cycles."),
+    ("zero-numerator ratio", f"J615 {H[:8]}: boot ok, s2idle 0/10."),
 ):
     check("row rejects " + label, m.is_row(value, H), False)
 check("row accepts measured pass", m.is_row(f"J615 {H[:8]} smoke passed, 0 failed units.", H), True)
+check("row accepts nonzero ratio", m.is_row(f"J615 {H[:8]}: passed 10/10 deep-sleep cycles.", H), True)
 check("Not yet field cannot supply a row",
       R(pr([], body=f"**Not yet:** J615 {H[:8]} smoke passed.")), "missing")
 check("carried row rejects caption", R(pr(["f.c"], body=f"J615 {X[:8]} smoke.")), "missing")

@@ -81,6 +81,10 @@ ZERO_FAILURE_RE = re.compile(
     r"|\bfail(?:s|ed|ures?)?\s*[=:]?\s*0\b)",
     re.I,
 )
+ZERO_SUCCESS_RE = re.compile(
+    r"(?<![\w/.-])0\s*/\s*[1-9]\d*(?!\s*(?:errors?|crashes?|panics?|avcs?|denials?|faults?|hangs?|timeouts?)\b)(?![\w/.-])",
+    re.I,
+)
 FAILED_ROW_RE = re.compile(r"\bfail(?:s|ed|ures?)?\b", re.I)
 RESULT_RE = re.compile(
     r"\b(?:booted|boots|ran|tested|pass(?:es|ed)?|ok|clean|works?|working|verified"
@@ -524,7 +528,7 @@ def row_sentences(line):
     """Yield affirmative evidence from a line with no pending or failed result."""
     if NOT_ROW_RE.search(line) or NEGATED_ROW_RE.search(line):
         return
-    if FAILED_ROW_RE.search(ZERO_FAILURE_RE.sub("", line)):
+    if FAILED_ROW_RE.search(ZERO_FAILURE_RE.sub("", line)) or ZERO_SUCCESS_RE.search(line):
         return
     if re.search(r"\b(?:queued|pending|deferred|owed|unverified|will|would|should)\b", line, re.I):
         return
