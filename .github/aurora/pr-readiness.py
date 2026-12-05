@@ -82,7 +82,7 @@ ZERO_FAILURE_RE = re.compile(
     re.I,
 )
 ZERO_SUCCESS_RE = re.compile(
-    r"(?<![\w/.-])0\s*/\s*[1-9]\d*(?!\s*(?:errors?|crashes?|panics?|avcs?|denials?|faults?|hangs?|timeouts?)\b)(?![\w/.-])",
+    r"(?<![\w/.-])0\s*/\s*[1-9]\d*(?!\.\d|[\d/])(?!\s*(?:errors?|crashes?|panics?|avcs?|denials?|faults?|hangs?|timeouts?)\b)",
     re.I,
 )
 FAILED_ROW_RE = re.compile(r"\bfail(?:s|ed|ures?)?\b", re.I)
