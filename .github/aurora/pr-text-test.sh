@@ -65,7 +65,22 @@ check "older pull request only warns" 'CREATED=2026-11-20T00:00:00Z PR_BODY="hel
 check "draft only warns" 'PR_DRAFT=true PR_BODY="hello" text'
 check "ready new pull request without the lines fails" '! PR_BODY="hello" text'
 
+check "older pull request with attribution in the body fails" '! CREATED=2026-11-20T00:00:00Z PR_BODY="hello
+Assisted-by: LLM (Claude:Opus 5.5)" text'
+check "older pull request with attribution keeps structure as a warning" 'CREATED=2026-11-20T00:00:00Z PR_BODY="hello" text'
+check "draft with attribution only warns" 'PR_DRAFT=true PR_BODY="hello
+Assisted-by: LLM (X)" text'
+check "trailer folded into a sentence fails" '! PR_BODY="$GOOD
+Merge-train error. Assisted-by: LLM (Anthropic:Claude Opus 5.5)" text'
+check "prose about dropping a quoted trailer passes" 'PR_BODY="$GOOD
+The carried \`Assisted-by: LLM\` trailer on the first commit is dropped." text'
+printf "packages/x/fix.patch: +Assisted-by: LLM\npackages/x/fix.patch: +Signed-off-by: A <a@example.org>\n" > "$WORK/patch-agent"
+printf "packages/x/fix.patch: +Signed-off-by: A <a@example.org>\npackages/x/fix.patch: + * assisted mode for the device\n" > "$WORK/patch-human"
+check "Assisted-by added inside a patch file fails" '! PATCH_LINES_FILE="$WORK/patch-agent" PR_BODY="$GOOD" text'
+check "a clean patch file passes" 'PATCH_LINES_FILE="$WORK/patch-human" PR_BODY="$GOOD" text'
+check "patch attribution fails on an older pull request too" '! CREATED=2026-11-20T00:00:00Z PATCH_LINES_FILE="$WORK/patch-agent" PR_BODY="hello" text'
+
 # A check that passes everything is worse than no check: the workflow
 # relies on these to fail loudly.
-[ "$count" -ge 22 ] || { echo "FAIL only $count checks ran"; fail=1; }
+[ "$count" -ge 30 ] || { echo "FAIL only $count checks ran"; fail=1; }
 exit $fail
