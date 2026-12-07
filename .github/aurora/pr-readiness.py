@@ -65,6 +65,10 @@ TRUSTED = {"OWNER", "MEMBER"}
 TRUSTED_BOTS = {x for x in os.environ.get("TRUSTED_BOTS", "aurora-silicon-review,aurora-silicon-review[bot]").split(",") if x}
 HWOK_LABEL = "hw-row-ok"
 IGNORE_CHECKS = re.compile(r"pr-readiness|readiness", re.I)
+# Checks whose verdict is about the PR text (title/body), not the code. A body
+# edit starts a new run at the same head, so only the newest run of the job
+# describes the current text: an older failed run is superseded by it.
+TEXT_CHECKS = re.compile(r"^(pr-text / )?pr-text$")
 
 GENS = {  # chip -> generation label
     "m1": "T8103 T6000 T6001 T6002",
@@ -460,7 +464,9 @@ def ci_state(pr):
     # A cancelled run is not a verdict on the code. It is superseded when
     # the same job (same app, same workflow file, same check name) started
     # later at this head and is pending or passed. Without the workflow
-    # identity nothing is superseded.
+    # identity nothing is superseded. A failed text check (TEXT_CHECKS) is
+    # superseded the same way, because its newer run judged the newer text;
+    # a failed code check stays failing whatever ran after it.
     def job(c):
         cs = c.get("checkSuite") or {}
         app = (cs.get("app") or {}).get("databaseId")
@@ -490,6 +496,8 @@ def ci_state(pr):
             if c["status"] != "COMPLETED":
                 pending.append(name)
             elif c["conclusion"] == "CANCELLED" and superseded(c):
+                passed += 1
+            elif TEXT_CHECKS.match(name) and c["conclusion"] in ("FAILURE", "TIMED_OUT") and superseded(c):
                 passed += 1
             elif c["conclusion"] in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
                 failing.append(f"[{name}]({c.get('detailsUrl') or pr['url']})")
