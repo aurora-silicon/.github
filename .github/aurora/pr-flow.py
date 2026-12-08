@@ -470,7 +470,7 @@ def oneline(text, n=280):
 
 # ---------------------------------------------------------------- actions
 
-EV_VERSION = 4  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
+EV_VERSION = 5  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
 HOLDS = {}  # PR key -> lane line that holds it (filled per run by lane_holds)
 EXPLICIT_HOLD_RE = re.compile(r"\bHOLD\b|do ?n[o']t merge|do-not-merge|rows? owed", re.I)
 HOLD_RE = re.compile(r"\bFAIL(ED|S|URES?)?\b|\bregress(ion|ed|es)\b|\breverted?\b", re.I)
