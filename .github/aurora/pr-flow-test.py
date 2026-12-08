@@ -220,6 +220,22 @@ def fp_of(node):
     return "|".join(str(x) for x in (node["headRefOid"], node["updatedAt"], roll, node["mergeable"], node["reviewDecision"], []))
 
 
+# 12-09 linux#2416: readiness says ready, but pr-flow's strict row gate says rows owed.
+_ev = dict(ev_of("linux", 2416, H1 if "H1" in globals() else "a" * 40, approved=False), blockers=["hw-row"], rows_why="rows owed (PR text)")
+_got = F.needs_of(_ev, {})
+if _got[0] != "hw-row" or "rows owed" not in _got[1]:
+    fail += 1
+    print(f"FAIL needs_of: ready PR with strict hw-row blocker shows {_got}")
+else:
+    print("ok   needs_of: ready PR with rows owed is hw-row, not merge")
+_got = F.needs_of(dict(ev_of("linux", 2417, "a" * 40), blockers=["mergeable?"]), {})
+if _got[0] != "merge":
+    fail += 1
+    print(f"FAIL needs_of: ready PR with only mergeable? shows {_got}")
+else:
+    print("ok   needs_of: ready PR with only mergeable? is merge")
+
+
 kunit_proven_real = F.kunit_proven
 
 
