@@ -220,6 +220,9 @@ def fp_of(node):
     return "|".join(str(x) for x in (node["headRefOid"], node["updatedAt"], roll, node["mergeable"], node["reviewDecision"], []))
 
 
+kunit_proven_real = F.kunit_proven
+
+
 def run_main(prs, detail_fails=False, budget=600):
     """prs: [(ev, cached_fp_matches, armed_by_flow)]. Returns the recorded writes."""
     writes = []
@@ -255,6 +258,8 @@ def run_main(prs, detail_fails=False, budget=600):
         raise AssertionError("test tried to reach GitHub")
 
     F.call, F.token = fake_call, no_token
+    # These cases test arm/merge sequencing; the linux KUnit gate has its own cases.
+    F.kunit_proven = lambda ev: (True, "fixture: KUnit proven")
     for g in ("counts", "ARMED_PER_REPO", "repo_actions", "LIVE_ARMS"):
         if isinstance(getattr(F, g, None), dict):
             getattr(F, g).clear()
@@ -265,6 +270,7 @@ def run_main(prs, detail_fails=False, budget=600):
         F.main()
     finally:
         sys.argv = argv
+        F.kunit_proven = kunit_proven_real
     return writes
 
 
