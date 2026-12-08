@@ -79,8 +79,9 @@ EXTRA = """id headRefName isCrossRepository authorAssociation mergeStateStatus
         ... on HeadRefForcePushedEvent{createdAt}
         ... on PullRequestCommit{commit{oid committedDate}}}}
       baseRefName"""
-DETAIL_Q = R.DETAIL_Q.replace("headRefOid baseRefName", "headRefOid " + EXTRA, 1)
-assert DETAIL_Q != R.DETAIL_Q, "pr-readiness DETAIL_Q changed shape; update EXTRA"
+DETAIL_Q = R.DETAIL_Q_FULL.replace("headRefOid baseRefName", "headRefOid " + EXTRA, 1)
+DETAIL_Q_BASIC = R.DETAIL_Q_BASIC.replace("headRefOid baseRefName", "headRefOid " + EXTRA, 1)
+assert DETAIL_Q != R.DETAIL_Q_FULL, "pr-readiness DETAIL_Q changed shape; update EXTRA"
 
 LIST_Q = """
 query($q:String!,$after:String){
@@ -469,9 +470,10 @@ def oneline(text, n=280):
 
 # ---------------------------------------------------------------- actions
 
-EV_VERSION = 3  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
+EV_VERSION = 4  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
 HOLDS = {}  # PR key -> lane line that holds it (filled per run by lane_holds)
-HOLD_RE = re.compile(r"\bHOLD\b|do ?n[o']t merge|do-not-merge|\bFAIL(ED|S|URES?)?\b|\bregress(ion|ed|es)\b|\breverted?\b|rows? owed", re.I)
+EXPLICIT_HOLD_RE = re.compile(r"\bHOLD\b|do ?n[o']t merge|do-not-merge|rows? owed", re.I)
+HOLD_RE = re.compile(r"\bFAIL(ED|S|URES?)?\b|\bregress(ion|ed|es)\b|\breverted?\b", re.I)
 # Explicit release: clears a hold from any scanned file when it is newer than the hold.
 RELEASE_RE = re.compile(r"\bverdict\W{0,8}MERGE\b|\bmerge[- ]ready\b|\bhold (lifted|released|cleared|removed)\b|\bunhold\b", re.I)
 # A passing re-run row: clears a hold only in the same file (the row lane superseding its own FAIL).
@@ -546,7 +548,8 @@ def lane_holds():
 
     A hold stays until a release newer than it: an explicit release line (Verdict: MERGE, merge-ready,
     hold lifted/released/cleared) from any scanned file, or a later PASS-with-no-failures row in the same
-    file. Neutral lines mentioning the PR change nothing, so a file scanned later can never hide a hold
+    file. Explicit hold language takes precedence over a passing row on the same line. Neutral lines
+    mentioning the PR change nothing, so a file scanned later can never hide a hold
     from another file. Across files, times are compared; a hold's time is its upper bound and a
     release's its lower bound, and a tie keeps the hold."""
     rx = re.compile(r"github\.com/" + ORG + r"/([\w.-]+)/pull/(\d+)|\b([a-z][\w.-]+)#(\d{2,5})\b")
@@ -561,8 +564,12 @@ def lane_holds():
             if "PR-FLOW ->" in line:
                 continue  # our own assignment lines
             explicit, passed = RELEASE_RE.search(line), PASS_RE.search(line)
-            if explicit or passed:
-                kind, when = (releases, (times[i][0], bool(explicit)))
+            if explicit:
+                kind, when = (releases, (times[i][0], True))
+            elif EXPLICIT_HOLD_RE.search(line):
+                kind, when = (holds, times[i][1])
+            elif passed:
+                kind, when = (releases, (times[i][0], False))
             elif HOLD_RE.search(line):
                 kind, when = (holds, times[i][1])
             else:
@@ -1106,6 +1113,12 @@ def atomic_write(path, text):
 
 # ---------------------------------------------------------------- main
 
+def detail(repo, number):
+    result = R.detail(ORG, repo, number, query_full=DETAIL_Q,
+                      query_basic=DETAIL_Q_BASIC, fetch=gql)
+    return result["repository"]["pullRequest"]
+
+
 def main():
     global DRY
     ap = argparse.ArgumentParser()
@@ -1117,7 +1130,7 @@ def main():
     if a.pr:
         load_members({})
         repo, n = a.pr.split("#")
-        pr = gql(DETAIL_Q, owner=ORG, name=repo, n=int(n))["repository"]["pullRequest"]
+        pr = detail(repo, int(n))
         ev = evaluate(pr)
         ev.pop("reviews")
         print(json.dumps(ev, indent=1))
@@ -1174,9 +1187,9 @@ def main():
                     stale.add(k)
                 continue
             try:
-                pr = gql(DETAIL_Q, owner=ORG, name=p["repository"]["name"], n=p["number"])["repository"]["pullRequest"]
+                pr = detail(p["repository"]["name"], p["number"])
                 ev = evaluate(pr)
-            except (RuntimeError, KeyError, TypeError) as e:
+            except (RuntimeError, SystemExit, KeyError, TypeError) as e:
                 log(f"{k}: {e}")
                 if st.get("ev"):
                     evs.append(st["ev"])

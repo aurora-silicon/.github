@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1"
+LOGIC = "2"  # bump when evaluation changes: the next sweep re-reads every PR
 MARKER = "<!-- aurora-pr-readiness"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -50,7 +51,7 @@ POLICY = "https://github.com/aurora-silicon/agent-guidelines/blob/main"
 # is never touched, except hw-row-ok, which it removes on a new head.
 STATE_LABELS = {
     "ready-to-merge": ("0e8a16", "Meets the merge policy: merge it (bot)"),
-    "needs-review": ("fbca04", "No approving review from Core or Omarchy Mac yet (bot)"),
+    "needs-review": ("fbca04", "No approving review from Core, Omarchy Mac or Aurora Maintainers yet (bot)"),
     "needs-hw-row": ("d4c5f9", "No hardware row at the PR head (bot)"),
     "changes-requested": ("e99695", "A reviewer requested changes (bot)"),
     "ci-failing": ("b60205", "A check failed at the PR head (bot)"),
@@ -61,8 +62,6 @@ PREFIX_LABELS = {"area:": "1d76db", "blast:": "5319e7", "door:": "bfd4f2"}
 HOLD_LABELS = {"hold", "blocked"}  # set by people; the bot never touches them
 BOT_LOGINS = {x for x in os.environ.get("BOT_LOGINS", "github-actions,github-actions[bot]").split(",") if x}
 TRUSTED = {"OWNER", "MEMBER"}
-# The organisation's review App posts agent verdicts (policy/pr-review.md);
-# GitHub reports its association as NONE, so trust it by login.
 TRUSTED_BOTS = {x for x in os.environ.get("TRUSTED_BOTS", "aurora-silicon-review,aurora-silicon-review[bot]").split(",") if x}
 HWOK_LABEL = "hw-row-ok"
 IGNORE_CHECKS = re.compile(r"pr-readiness|readiness", re.I)
@@ -77,12 +76,48 @@ GENS = {  # chip -> generation label
 }
 CHIP_GEN = {c: g for g, cs in GENS.items() for c in cs.split()}
 MAC_RE = re.compile(r"(?<![\w/.-])(J\d{3}[a-z]{0,2}|T[68]\d{3}|M[1-5](?: (?:Pro|Max|Ultra|Air|mini))?|Neo|MacBook(?: \w+)?|Mac ?mini|iMac|Mac Studio)(?![\w/.-])", re.I)
-RESULT_RE = re.compile(r"\b(boots?|booted|row|ran|runs?|tested|tests?|pass(?:es|ed)?|fail(?:s|ed|ures?)?|ok|clean|soak|deqp|cts|kunit|regression|avcs?|units|works?|working|results?|no change)\b", re.I)
-NOT_ROW_RE = re.compile(r"^\W*(forward-)?(merged?|rebased?|cherry-picked)\b", re.I)
+ZERO_FAILURE_RE = re.compile(
+    r"(?:\b(?:0|zero|no)\s+fail(?:s|ed|ures?)?\b"
+    r"|\bfail(?:s|ed|ures?)?\s*[=:]?\s*0\b)",
+    re.I,
+)
+ZERO_SUCCESS_RE = re.compile(
+    r"(?<![\w/.-])0\s*/\s*[1-9]\d*(?!\.\d|[\d/])(?!\s*(?:errors?|crashes?|panics?|avcs?|denials?|faults?|hangs?|timeouts?)\b)",
+    re.I,
+)
+FAILED_ROW_RE = re.compile(r"\bfail(?:s|ed|ures?)?\b", re.I)
+RESULT_RE = re.compile(
+    r"\b(?:booted|boots|ran|tested|pass(?:es|ed)?|ok|clean|works?|working|verified"
+    r"|resumed|woke|no change)\b", re.I
+)
+NOT_ROW_RE = re.compile(
+    r"^\W*(?:(?:forward-)?(?:merged?|rebased?|cherry-picked)\b"
+    r"|(?:not\s+yet|still\s+to\s+run|todo)\s*:)",
+    re.I,
+)
+NEGATED_ROW_RE = re.compile(
+    r"(?:"
+    r"\b(?:not|never|n't|hasn't|haven't|didn't|wasn't|weren't)\s+(?:yet\s+)?(?:been\s+)?"
+    r"(?:boot(?:ed|s|ing)?|test(?:ed|s|ing)?|re-?test(?:ed|ing)?|run|ran|re-?run|verified|tried)\b"
+    r"|\b(?:untested|unbooted)\b"
+    r"|\bno\s+(?:hardware\s+)?(?:row|boot|test)\b"
+    r"|\bwould\s+(?:do|suffice|cover)\b"
+    r"|\bneeds?\s+(?:a\s+)?(?:hardware\s+)?(?:boot|row|test)\b"
+    r"|\b(?:rows?|boots?|tests?|runs?)\s+(?:(?:is|are|still)\s+)*(?:owed|pending|deferred)\b"
+    r"|\b(?:owed|pending|deferred)\s+(?:hardware\s+)?(?:rows?|boots?|tests?|runs?)\b"
+    r"|\b(?:exact[- ]head|at\s+head|at\s+this\s+head|at\s+the\s+head)\b[^.;\n]*\b(?:queued|pending|deferred|owed|missing|not\s+(?:yet\s+)?(?:booted|tested|run|verified))\b"
+    r"|\b(?:boot|row|test|smoke|refresh|run)\s+(?:of|at|on|for)\s+`?[0-9a-f]{7,40}`?\s*(?:\(\s*)?(?:is\s+)?(?:queued|pending|needed|deferred|owed|missing|would\s+do)\b"
+    r"|\b`?[0-9a-f]{7,40}`?\s*(?:\(\s*)?(?:is\s+)?(?:queued|pending|deferred|owed|untested|unbooted)\b"
+    r")",
+    re.I,
+)
+SENT_SPLIT_RE = re.compile(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\bno)[.!?]+\s+")
 HEX_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 VERDICT_RE = re.compile(r"^[^\w\n]*verdict[^\w\n]{0,8}(MERGE|FINISH|HOLD|CLOSE)\b", re.I | re.M)
 
 writes = 0
+RATE = {}  # X-RateLimit-Resource -> remaining, from the latest response
+RATE_FLOOR = 150
 
 
 class WriteCap(Exception):
@@ -114,6 +149,9 @@ def request(method, path, body=None, tries=4):
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 raw = r.read()
+                left = r.headers.get("X-RateLimit-Remaining")
+                if left and left.isdigit():
+                    RATE[r.headers.get("X-RateLimit-Resource") or "core"] = int(left)
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as e:
             msg = e.read().decode(errors="replace")[:300]
@@ -146,7 +184,7 @@ query($owner:String!,$name:String!,$after:String){
   repository(owner:$owner,name:$name){
     pullRequests(states:OPEN,first:50,after:$after){
       pageInfo{hasNextPage endCursor}
-      nodes{number updatedAt headRefOid isDraft mergeable reviewDecision
+      nodes{number updatedAt headRefOid baseRefOid isDraft mergeable reviewDecision
         labels(first:30){nodes{name}}
         commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}
 """
@@ -162,17 +200,102 @@ query($owner:String!,$name:String!,$n:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$n){
       number state title body url createdAt updatedAt isDraft mergeable reviewDecision
-      headRefOid baseRefName author{login __typename}
+      headRefOid baseRefName baseRefOid author{login __typename}
       labels(first:50){nodes{name}}
-      files(first:100){totalCount nodes{path}}
+      files(first:100){totalCount nodes{path changeType}}
       latestOpinionatedReviews(first:30){nodes{state author{login} authorAssociation submittedAt url commit{oid}}}
-      reviews(last:30){nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}
+      reviews(last:30){pageInfo{hasPreviousPage startCursor} nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}
       comments(last:100){totalCount nodes{databaseId body url author{login} authorAssociation createdAt}}
-      commits(last:1){nodes{commit{committedDate statusCheckRollup{state contexts(first:100){nodes{
-        __typename
-        ... on CheckRun{name status conclusion detailsUrl}
-        ... on StatusContext{context state targetUrl}}}}}}}}}}
+      commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){
+        pageInfo{hasNextPage endCursor} nodes{CTX_NODES}}}}}}}}}
 """
+# The rest of a head's check contexts, 100 at a time (heads with re-runs and twin events pass 100).
+MORE_Q = """
+query($owner:String!,$name:String!,$oid:GitObjectID!,$after:String){
+  repository(owner:$owner,name:$name){object(oid:$oid){... on Commit{statusCheckRollup{
+    contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{CTX_NODES}}}}}}}
+"""
+CTX_NODES = """
+        __typename
+        ... on CheckRun{name status conclusion detailsUrl databaseId startedAt CHECK_SUITE}
+        ... on StatusContext{context state targetUrl}"""
+CHECK_SUITE = "checkSuite{app{databaseId} workflowRun{workflow{resourcePath}}}"
+MAX_CONTEXT_PAGES = 10  # 1000 contexts; beyond that the CI row is "pending" (never read as passed)
+DETAIL_Q_FULL = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
+DETAIL_Q_BASIC = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
+MORE_Q_FULL = MORE_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
+MORE_Q_BASIC = MORE_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
+full_checks = [True]  # False once the token cannot read workflow runs
+
+
+REVIEWS_Q = """
+query($owner:String!,$name:String!,$n:Int!,$before:String!){
+  repository(owner:$owner,name:$name){pullRequest(number:$n){
+    reviews(last:100,before:$before){pageInfo{hasPreviousPage startCursor}
+      nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}}}}
+"""
+
+
+def detail(owner, name, n, *, query_full=DETAIL_Q_FULL, query_basic=DETAIL_Q_BASIC, fetch=None):
+    fetch = fetch or graphql
+    d = None
+    if full_checks[0]:
+        try:
+            d = fetch(query_full, owner=owner, name=name, n=n)
+        except (SystemExit, RuntimeError) as e:
+            if "workflowRun" not in str(e) and "not accessible" not in str(e).lower():
+                raise
+            log(f"::notice::check suite identity not readable ({e}); cancelled checks are never superseded")
+            full_checks[0] = False
+    if d is None:
+        d = fetch(query_basic, owner=owner, name=name, n=n)
+    pr = (d.get("repository") or {}).get("pullRequest")
+    more_contexts(owner, name, pr, fetch=fetch)
+    reviews = (pr or {}).get("reviews") or {}
+    page = reviews.get("pageInfo") or {}
+    cursors = set()
+    while page.get("hasPreviousPage"):
+        cursor = page.get("startCursor")
+        if not cursor or cursor in cursors:
+            raise SystemExit("GraphQL: incomplete review pagination")
+        cursors.add(cursor)
+        older = fetch(REVIEWS_Q, owner=owner, name=name, n=n, before=cursor)
+        older = older["repository"]["pullRequest"]["reviews"]
+        reviews["nodes"] = older["nodes"] + reviews["nodes"]
+        page = older["pageInfo"]
+    return d
+
+
+def more_contexts(owner, name, pr, *, fetch=None):
+    """Read every check context of the head, not only the first 100."""
+    fetch = fetch or graphql
+    commit = (((pr or {}).get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
+    roll = commit.get("statusCheckRollup") or {}
+    ctx = roll.get("contexts") or {}
+    if not roll.get("contexts"):
+        return  # no status rollup at all: nothing to page
+    page = ctx.get("pageInfo")
+    if not isinstance(page, dict) or not isinstance(page.get("hasNextPage"), bool):
+        ctx["truncated"] = True  # contexts without page metadata: never read the prefix as the whole list
+        return
+    pages = 1
+    while page.get("hasNextPage"):
+        if pages >= MAX_CONTEXT_PAGES:
+            ctx["truncated"] = True
+            return
+        q = MORE_Q_FULL if full_checks[0] else MORE_Q_BASIC
+        if not commit.get("oid") or not page.get("endCursor"):
+            ctx["truncated"] = True  # cannot continue: never read the prefix as the whole list
+            return
+        nxt = fetch(q, owner=owner, name=name, oid=commit["oid"], after=page["endCursor"])
+        c = ((((nxt.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts"))
+        if (not isinstance(c, dict) or not isinstance(c.get("nodes"), list) or not isinstance(c.get("pageInfo"), dict)
+                or not isinstance(c["pageInfo"].get("hasNextPage"), bool)):
+            ctx["truncated"] = True  # null commit, rollup, page or page flag: CI stays pending
+            return
+        ctx["nodes"] = (ctx.get("nodes") or []) + c["nodes"]
+        page = c["pageInfo"]
+        pages += 1
 
 
 # ---------------------------------------------------------------- body parsing
@@ -334,6 +457,33 @@ def ci_state(pr):
     nodes = (((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {})
     ctx = (nodes.get("contexts") or {}).get("nodes") or []
     failing, pending, passed = [], [], 0
+    if (nodes.get("contexts") or {}).get("truncated"):
+        pending.append(f"more than {len(ctx)} checks at this head (not all read)")
+    # A cancelled run is not a verdict on the code. It is superseded when
+    # the same job (same app, same workflow file, same check name) started
+    # later at this head and is pending or passed. Without the workflow
+    # identity nothing is superseded.
+    def job(c):
+        cs = c.get("checkSuite") or {}
+        app = (cs.get("app") or {}).get("databaseId")
+        wf = ((cs.get("workflowRun") or {}).get("workflow") or {}).get("resourcePath")
+        return (app, wf, c["name"]) if app and wf else None
+    replacements = {}
+    for c in ctx:
+        if c["__typename"] == "CheckRun" and job(c):
+            if c["status"] != "COMPLETED" or c["conclusion"] == "SUCCESS":
+                replacements.setdefault(job(c), []).append(c)
+
+    def superseded(c):
+        for other in replacements.get(job(c), ()):
+            old_id, new_id = c.get("databaseId"), other.get("databaseId")
+            if old_id and new_id:
+                if new_id > old_id:
+                    return True
+            elif c.get("startedAt") and (other.get("startedAt") or "") > c["startedAt"]:
+                return True
+        return False
+
     for c in ctx:
         if c["__typename"] == "CheckRun":
             name = c["name"]
@@ -341,6 +491,8 @@ def ci_state(pr):
                 continue
             if c["status"] != "COMPLETED":
                 pending.append(name)
+            elif c["conclusion"] == "CANCELLED" and superseded(c):
+                passed += 1
             elif c["conclusion"] in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
                 failing.append(f"[{name}]({c.get('detailsUrl') or pr['url']})")
             else:
@@ -374,44 +526,261 @@ def head_prefix_in(text, head):
     return False
 
 
+def row_sentences(line):
+    """Yield affirmative evidence from a line with no pending or failed result."""
+    if NOT_ROW_RE.search(line) or NEGATED_ROW_RE.search(line):
+        return
+    if FAILED_ROW_RE.search(ZERO_FAILURE_RE.sub("", line)) or ZERO_SUCCESS_RE.search(line):
+        return
+    if re.search(r"\b(?:queued|pending|deferred|owed|unverified|will|would|should)\b", line, re.I):
+        return
+    for sentence in SENT_SPLIT_RE.split(line):
+        evidence = re.sub(r"^\s*(?:[-*]\s+)?(?:\*\*)?tested:\*{0,2}\s*", "", sentence, flags=re.I)
+        if MAC_RE.search(evidence) and (RESULT_RE.search(evidence) or ZERO_FAILURE_RE.search(evidence)):
+            yield evidence
+
+
 def is_row(line, head):
-    """A hardware row: head SHA, a Mac and a result on one line."""
-    return (head_prefix_in(line, head) and MAC_RE.search(line) and RESULT_RE.search(line)
-            and not NOT_ROW_RE.search(line))
+    return any(head_prefix_in(sentence, head) for sentence in row_sentences(line))
+
+
+_resolved = {}  # token -> full SHA, or "" when GitHub says no such commit (kept across sweeps)
+_eq = {}  # "base tip|sha|head" -> True/False (kept across sweeps; only definite answers)
+_same = {}
+UNSURE = set()  # PRs with an unknown comparison: the next sweep reads them again
+CARRIED = set()  # PRs whose row (or hw-row-ok) counts through an earlier commit
+_head_mb = {}
+COMPARE_MAX = 300  # the compare API lists at most 300 files
+
+
+class Unknown(Exception):
+    """The API could not answer: neither proof nor disproof."""
+
+
+def resolve_sha(token):
+    """Full commit SHA for a 7+ hex prefix in this repository, or None."""
+    if token not in _resolved:
+        try:
+            r = request("GET", f"/repos/{REPO}/commits/{token}")
+            sha = r.get("sha") or ""
+            _resolved[token] = sha if re.fullmatch(r"[0-9a-f]{40}", sha) and sha.startswith(token) else ""
+        except SystemExit as e:  # unknown, ambiguous or not reachable: fail closed
+            if not re.search(r"HTTP (404|422)", str(e)):
+                return None  # transient: do not remember
+            _resolved[token] = ""
+    return _resolved[token] or None
+
+
+def rate_low():
+    return any(v < RATE_FLOOR for v in RATE.values())
+
+
+def compare(a, b, files=True):
+    """(merge-base SHA, files changed on b since it, status), or Unknown.
+    The compare API lists the changed files (at most 300 for the whole
+    comparison) on the first page only; per_page pages the commits."""
+    try:
+        r = request("GET", f"/repos/{REPO}/compare/{a}...{b}?per_page=1")
+    except SystemExit as e:
+        raise Unknown(str(e))
+    mb = (r.get("merge_base_commit") or {}).get("sha") or ""
+    out = r.get("files") or []
+    if not mb or (files and len(out) >= COMPARE_MAX):
+        raise Unknown("compare truncated or without a merge base")
+    return mb, out, r.get("status") or ""
+
+
+def entries(sha_dirs):
+    """{(sha, dir): {name: (oid, mode, type)} or None if the dir is absent}.
+    Raises Unknown unless every commit resolves and every dir is a tree."""
+    owner, name = REPO.split("/", 1)
+    keys = sorted(sha_dirs)
+    shas = sorted({k[0] for k in keys})
+    decl, sel, var = [], [], {"owner": owner, "name": name}
+    for i, sha in enumerate(shas):
+        decl.append(f"$c{i}:String!")
+        sel.append(f"c{i}:object(expression:$c{i}){{oid}}")
+        var[f"c{i}"] = sha
+    for i, (sha, d) in enumerate(keys):
+        decl.append(f"$t{i}:String!")
+        sel.append(f"t{i}:object(expression:$t{i}){{__typename ... on Tree{{entries{{name oid mode type}}}}}}")
+        var[f"t{i}"] = f"{sha}:{d}"
+    q = "query($owner:String!,$name:String!," + ",".join(decl) + "){repository(owner:$owner,name:$name){" + " ".join(sel) + "}}"
+    try:
+        r = graphql(q, **var)["repository"]
+    except SystemExit as e:
+        raise Unknown(str(e))
+    for i, sha in enumerate(shas):
+        if (r.get(f"c{i}") or {}).get("oid") != sha:
+            raise Unknown(f"commit {short(sha)} does not resolve")
+    out = {}
+    for i, k in enumerate(keys):
+        t = r.get(f"t{i}")
+        if t is None:
+            out[k] = None  # the commit resolves, so the directory is absent
+        elif t.get("__typename") != "Tree" or t.get("entries") is None:
+            raise Unknown(f"{k[1] or '/'} is not a directory at {short(k[0])}")
+        else:
+            out[k] = {e["name"]: (e["oid"], e["mode"], e["type"]) for e in t["entries"]}
+    return out
+
+
+def same_pr_files(pr, sha, head):
+    """merge-policy.md 5: a forward merge or rebase that leaves the changed
+    files byte-identical keeps the row.
+
+    True when the base only moved forward and every file the PR changes
+    (at the head, and at `sha` against the base branch) has the same tree
+    entry (blob or submodule commit, mode, type) or is absent at both
+    commits. False when that is disproved, None when the API could not
+    tell (rate limit, errors, truncated lists)."""
+    if not sha or sha == head:
+        return False
+    key = (pr["number"], sha, head)
+    if key in _same:
+        return _same[key]
+    tip = pr.get("baseRefOid") or ""
+    ekey = f"{tip}|{sha}|{head}"
+    if re.fullmatch(r"[0-9a-f]{40}", tip) and ekey in _eq:
+        _same[key] = _eq[ekey]
+        return _eq[ekey]
+    res = None
+    try:
+        if rate_low():
+            raise Unknown("API rate limit low")
+        files = pr.get("files") or {}
+        nodes = files.get("nodes") or []
+        if not nodes or files.get("totalCount", 0) > len(nodes):
+            raise Unknown("PR file list empty or truncated")
+        # Both comparisons use the resolved base tip, which is also part of
+        # the cache key: a moved base is compared afresh.
+        if not re.fullmatch(r"[0-9a-f]{40}", tip):
+            raise Unknown("base tip unknown")
+        base = tip
+        mb_then, then, _ = compare(base, sha)
+        if not then or not {f["path"] for f in nodes} <= {f["filename"] for f in then}:
+            res = False  # the commit does not change every file the PR changes: not this PR
+        else:
+            if (tip, head) not in _head_mb:
+                mb, now_files, _ = compare(base, head)
+                _head_mb[(tip, head)] = (mb, now_files)
+            mb_now, now_files = _head_mb[(tip, head)]
+            if mb_then != mb_now and compare(mb_then, mb_now, files=False)[2] != "ahead":
+                res = False  # the base did not move forward (retarget or older base)
+            else:
+                paths = {f["path"] for f in nodes}
+                for f in then + now_files:  # old paths of renames on either side
+                    paths.add(f["filename"])
+                    if f.get("previous_filename"):
+                        paths.add(f["previous_filename"])
+                split = {pth: (pth.rsplit("/", 1) if "/" in pth else ["", pth]) for pth in paths}
+                tree = entries({(c, d) for d, _ in split.values() for c in (sha, head)})
+                for f in nodes:  # a file the head has must be listed at the head
+                    if f.get("changeType") != "DELETED":
+                        d, b = split[f["path"]]
+                        if not (tree[(head, d)] or {}).get(b):
+                            raise Unknown(f"{f['path']} not found at the head")
+                res = all(((tree[(sha, d)] or {}).get(b)) == ((tree[(head, d)] or {}).get(b))
+                          for d, b in split.values())
+    except Unknown as e:
+        log(f"#{pr['number']}: equivalence {short(sha)}..{short(head)} unknown: {e}")
+        res = None
+        UNSURE.add(pr["number"])
+    _same[key] = res
+    if res is not None:
+        _eq[ekey] = res
+    return res
+
+
+MAX_EQUIV = 6
+
+
+def body_row_lines(body):
+    """Lines of a PR body outside the visible 'Not yet:' field."""
+    cur, fold = None, 0
+    for raw in strip_comments(body).splitlines():
+        low_raw = raw.lower()
+        if "<details" in low_raw:
+            fold += 1
+            cur = None
+        if "</details>" in low_raw:
+            fold = max(0, fold - 1)
+            continue
+        if fold:
+            yield raw
+            continue
+        l = raw.lstrip()
+        head_line = l.startswith("#")
+        l = re.sub(r"^#+\s*", "", l)
+        l = re.sub(r"^[-*+]\s+", "", l)
+        l = re.sub(r"[*_]", "", l)
+        m = FIELD_RE.match(l.lower())
+        if m or (head_line and HEAD_RE.match(l.lower().strip())):
+            cur = (m or HEAD_RE.match(l.lower().strip())).group(1)
+        elif head_line:
+            cur = None
+        if cur == "not yet":
+            continue
+        yield raw
 
 
 def find_row(pr, sec, head):
     if re.search(r"no runtime (change|effect)", sec.get("tested", ""), re.I):
         return "ok", "not needed: no runtime change"
-    for line in strip_comments(pr["body"] or "").splitlines():
-        if is_row(line, head):
-            return "ok", f"in the PR body at `{short(head)}`"
+    sources = [("the PR body", list(body_row_lines(pr["body"] or "")))]
     for c in reversed(pr["comments"]["nodes"]):
-        body = strip_comments(c["body"] or "")
-        if MARKER in (c["body"] or ""):
-            continue
-        for line in body.splitlines():
+        if MARKER not in (c["body"] or ""):
+            sources.append((f"[comment]({c['url']})", strip_comments(c["body"] or "").splitlines()))
+    for where, lines in sources:
+        for line in lines:
             if is_row(line, head):
-                return "ok", f"[comment]({c['url']}) at `{short(head)}`"
+                return "ok", f"{where} at `{short(head)}`"
+    # A row at an earlier commit still counts when the PR's changed files
+    # are byte-identical at the head (a merge of the base branch, a clean
+    # rebase, or a candidate that carries the PR unchanged).
+    tried, unsure = set(), False
+    for where, lines in sources:
+        for sentence in (sentence for line in lines for sentence in row_sentences(line)):
+            for tok in HEX_RE.findall(sentence.lower()):
+                if tok in tried or head.startswith(tok) or len(tried) >= MAX_EQUIV or re.fullmatch(r"20\d{6}", tok):
+                    continue
+                tried.add(tok)
+                sha = resolve_sha(tok)
+                eq = same_pr_files(pr, sha, head) if sha else False
+                if eq:
+                    CARRIED.add(pr["number"])
+                    return "ok", (f"{where} at `{short(sha)}`; the changed files are byte-identical "
+                                  f"at `{short(head)}`")
+                if eq is None:
+                    unsure = True
+    if unsure:
+        return "missing", (f"no line with the head SHA `{short(head)}`; a row at an earlier commit could not "
+                           "be compared yet (checked again on the next run)")
     return "missing", f"no line with the head SHA `{short(head)}`, a Mac and a result in the PR body or a comment"
 
 
 def review_state(pr, head):
     author = (pr["author"] or {}).get("login", "")
+    # App reviews can be absent from latestOpinionatedReviews. Derive each
+    # reviewer's latest opinion from reviews; comments do not replace an
+    # opinion, but a dismissal invalidates an earlier approval or request.
+    latest = {}
+    opinions = (pr["latestOpinionatedReviews"]["nodes"] or []) + pr["reviews"]["nodes"]
+    for r in sorted(opinions, key=lambda r: r.get("submittedAt") or ""):
+        who = (r["author"] or {}).get("login")
+        if who and who != author and r["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[who] = r
     approvals, changes = [], []
-    for r in pr["latestOpinionatedReviews"]["nodes"]:
-        who = (r["author"] or {}).get("login", "ghost")
-        if who == author:
-            continue
-        if r["state"] == "APPROVED":
+    for who, r in latest.items():
+        if r["state"] == "APPROVED" and (r.get("commit") or {}).get("oid") == head:
             approvals.append((who, r))
         elif r["state"] == "CHANGES_REQUESTED":
             changes.append((who, r))
     decision = pr.get("reviewDecision")
-    trusted = [w for w, r in approvals if r["authorAssociation"] in ("OWNER", "MEMBER") or w in TRUSTED_BOTS]
+    trusted = [w for w, r in approvals if r["authorAssociation"] in TRUSTED or w in TRUSTED_BOTS]
     # Agents that share the author's account post their verdict as a review
-    # or comment (policy/pr-review.md). Only members' verdicts count, only a
-    # line with one verdict (not the template's list), latest one wins.
+    # or comment (policy/pr-review.md). Members and the review App count.
+    # Use one verdict per line and take the latest at this head.
     # The author's own account never approves its PR (merge-policy.md 4),
     # so its MERGE verdicts are ignored; its FINISH, HOLD and CLOSE verdicts
     # (an agent sharing the account reporting blockers) still count.
@@ -434,15 +803,15 @@ def review_state(pr, head):
                 continue
             if oid == head or head_prefix_in(line, head):
                 agent = (m.group(1).upper(), url)
-    if decision == "APPROVED" or (decision is None and trusted):
+    if approvals and (decision == "APPROVED" or (decision is None and trusted)):
         names = ", ".join(sorted({w for w, _ in approvals})) or "approved"
         state = ("ok", f"approved by {names}")
     elif agent and agent[0] == "MERGE":
         state = ("ok", f"[review verdict MERGE at `{short(head)}`]({agent[1]}); no GitHub approval yet, so approve it or merge through the bypass (`--admin`)")
     elif approvals:
-        state = ("missing", "approved by " + ", ".join(w for w, _ in approvals) + ", but GitHub does not count it yet (code owner from Core or Omarchy Mac needed, or approval went stale)")
+        state = ("missing", "approved by " + ", ".join(w for w, _ in approvals) + ", but GitHub does not count it yet (code owner from Core, Omarchy Mac or Aurora Maintainers needed, or approval went stale)")
     else:
-        state = ("missing", "needs one approving review from Core or Omarchy Mac (not the author)")
+        state = ("missing", "needs one approving review from Core, Omarchy Mac or Aurora Maintainers (not the author)")
     ch = ("ok", "none") if not changes else ("open", "requested by " + ", ".join(f"[{w}]({r['url']})" for w, r in changes))
     if agent and agent[0] in ("FINISH", "HOLD", "CLOSE") and not changes:
         ch = ("open", f"[review verdict {agent[0]} at `{short(head)}`]({agent[1]})")
@@ -468,13 +837,23 @@ def evaluate(pr, rules, prev_hwok):
     row, row_msg = find_row(pr, sec, head)
     hwok_head = prev_hwok
     if HWOK_LABEL in labels:
-        if prev_hwok and prev_hwok != head:
+        # The label vouches for the commit it was set on (hwok in the marker).
+        eq = same_pr_files(pr, prev_hwok, head) if prev_hwok and prev_hwok != head else True
+        if eq is False:
             labels.discard(HWOK_LABEL)
             hwok_head = ""
-        else:
-            hwok_head = head
+        elif eq is None:
+            hwok_head = prev_hwok  # keep the label, do not count it until compared
             if row != "ok":
-                row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(head)}`"
+                row_msg = (f"`{HWOK_LABEL}` was set for `{short(prev_hwok)}`; GitHub could not compare it with "
+                           f"`{short(head)}` yet (checked again on the next run; a maintainer may re-apply the label)")
+        else:
+            hwok_head = prev_hwok or head
+            if hwok_head != head:
+                CARRIED.add(pr["number"])
+            if row != "ok":
+                row, row_msg = "ok", f"`{HWOK_LABEL}` set by a maintainer for `{short(hwok_head)}`" + (
+                    f"; the changed files are byte-identical at `{short(head)}`" if hwok_head != head else "")
     else:
         hwok_head = ""
     conflict = pr["mergeable"] == "CONFLICTING"
@@ -562,12 +941,15 @@ def apply(owner, name, pr, want, have_after, body, event_pr, new_pr):
     have = {l["name"] for l in pr["labels"]["nodes"]}
     add = sorted(want - have)
     remove = sorted(l for l in have if (owned(l) and l not in want) or (l == HWOK_LABEL and l not in have_after))
+    # Removals first, ready-to-merge first of all: a run cut short must not
+    # leave ready-to-merge next to a new blocker.
+    remove.sort(key=lambda l: l != "ready-to-merge")
+    for l in remove:
+        request("DELETE", f"/repos/{owner}/{name}/issues/{n}/labels/{urllib.request.quote(l, safe='')}")
     for l in add:
         ensure_label(owner, name, l)
     if add:
         request("POST", f"/repos/{owner}/{name}/issues/{n}/labels", {"labels": add})
-    for l in remove:
-        request("DELETE", f"/repos/{owner}/{name}/issues/{n}/labels/{urllib.request.quote(l, safe='')}")
     mine = bot_comments(pr)
     changed = bool(add or remove)
     if mine:
@@ -592,29 +974,35 @@ def main():
             state = json.load(open(state_file))
         except ValueError:
             state = {}
-    gen = f"{VERSION}:{co_sha}"
+    gen = f"{VERSION}:{LOGIC}:{co_sha}"
     if state.get("_gen") != gen:
-        state = {"_gen": gen}
+        state = {"_gen": gen, "_eq": state.get("_eq", {}), "_sha": state.get("_sha", {})}
+    _eq.update(state.get("_eq") or {})
+    _resolved.update(state.get("_sha") or {})
     only = os.environ.get("PR", "").strip()
     todo = []
     if only:
         todo = [int(only)]
     else:
         after = None
-        open_now = set()
+        open_now, heads_now = set(), set()
         while True:
             d = graphql(LIST_Q, owner=owner, name=name, after=after)["repository"]["pullRequests"]
             for p in d["nodes"]:
                 open_now.add(str(p["number"]))
+                heads_now.add(p["headRefOid"])
                 roll = (((p["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {}).get("state")
                 fp = "|".join(str(x) for x in (p["headRefOid"], p["updatedAt"], roll, p["mergeable"], p["reviewDecision"], p["isDraft"], sorted(l["name"] for l in p["labels"]["nodes"])))
-                if state.get(str(p["number"]), {}).get("fp") != fp:
+                old = state.get(str(p["number"]), {})
+                # A row carried from an earlier commit was proved against
+                # one base tip: read the PR again when the base moves.
+                if old.get("fp") != fp or (old.get("tip") and old["tip"] != p.get("baseRefOid")):
                     todo.append(p["number"])
                 state.setdefault(str(p["number"]), {})["seen"] = fp
             if not d["pageInfo"]["hasNextPage"]:
                 break
             after = d["pageInfo"]["endCursor"]
-        for k in [k for k in state if k != "_gen" and k not in open_now]:
+        for k in [k for k in state if not k.startswith("_") and k not in open_now]:
             del state[k]
         log(f"{REPO}: {len(open_now)} open, {len(todo)} changed since the last sweep")
     start = time.time()
@@ -625,7 +1013,7 @@ def main():
                 log(f"time budget used; {len(todo) - i} PRs left for the next sweep")
                 break
             try:
-                pr = graphql(DETAIL_Q, owner=owner, name=name, n=n)["repository"]["pullRequest"]
+                pr = detail(owner, name, n)["repository"]["pullRequest"]
             except SystemExit as e:
                 log(f"::warning::#{n}: {e}")
                 failed += 1
@@ -663,12 +1051,21 @@ def main():
                 # Labels we just wrote change the fingerprint; record the
                 # listing fingerprint with our labels so the next sweep
                 # does not re-read an unchanged PR.
-                st["fp"] = st["seen"] if not only else ""
+                # A PR with an unknown comparison stays eligible, so it is
+                # compared again once the API answers.
+                st["fp"] = st["seen"] if not only and n not in UNSURE else ""
+            if n in CARRIED and pr and pr.get("baseRefOid"):
+                st["tip"] = pr["baseRefOid"]
+            else:
+                st.pop("tip", None)
     finally:
         if state_file:
             for v in state.values():
                 if isinstance(v, dict):
                     v.pop("seen", None)
+            if not only:  # keep answers for current heads, and the newest SHA lookups
+                state["_eq"] = {k: v for k, v in _eq.items() if k.rsplit("|", 1)[-1] in heads_now}
+                state["_sha"] = dict(list(_resolved.items())[-3000:])
             json.dump(state, open(state_file, "w"))
     log(f"done; {writes} writes, {failed} PRs failed")
     if only and failed:

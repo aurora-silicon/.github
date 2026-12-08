@@ -12,10 +12,10 @@ how maintainers use it is the [maintainer handbook](https://github.com/aurora-si
 | Label | Set when |
 | --- | --- |
 | `ready-to-merge` | CI at the head passed (or the change has no CI), an approving review counts, a hardware row is at the head (or `No runtime change.`), no open change request, no conflict, no `hold` or `blocked`, and (for PRs opened from 2026-11-25) the body has its `Tested:` and `Risk:` lines. |
-| `needs-review` | No approval that GitHub counts (Core or Omarchy Mac, not the author), and no `Verdict: MERGE` at the head from an organisation member other than the author. |
-| `needs-hw-row` | No line in the PR body (folded blocks included) or a comment with the head SHA (7+ hex digits) and a Mac (`J616s`, `T6040`, `M2 Air`, ...), and `Tested:` does not say `no runtime change`. |
+| `needs-review` | No approval that GitHub counts (Core, Omarchy Mac or Aurora Maintainers, not the author), and no `Verdict: MERGE` at the head from an organisation member other than the author. |
+| `needs-hw-row` | No sentence in the PR body or a comment names the head SHA (7+ hex digits), a Mac (`J616s`, `T6040`, `M2 Air`, ...), and an affirmative result. Lines with pending or failed results and the visible `Not yet:` field do not count. The label also requires that and `Tested:` does not say `no runtime change`. A row line naming an earlier commit (a merge of `main` into the branch, a clean rebase, an amended message, or a candidate that carries the PR unchanged) counts when every file the PR changes (at the head, and at that commit against the base branch) has the same tree entry at both commits (blob or submodule commit, mode, type) and the base only moved forward ([merge policy](https://github.com/aurora-silicon/agent-guidelines/blob/main/policy/merge-policy.md) sections 3 and 5). When GitHub cannot answer (errors, rate limit, more than 100 PR files or 300 files against the base) the row does not count. |
 | `changes-requested` | A reviewer's latest review requests changes, or the latest review verdict at the head is FINISH, HOLD or CLOSE. |
-| `ci-failing` | A check failed at the head. |
+| `ci-failing` | A check failed at the head. A cancelled check does not count when the same job (same app, workflow file and check name) has a newer pending or successful run at the head. A newer pending run keeps CI pending. Runs from different workflows or apps are evaluated independently. |
 | `merge-conflict` | The PR conflicts with its base branch. |
 | `needs-template` | The body lacks `Tested:` or `Risk:` (door and Macs). |
 | `area:<name>` | A changed file matches a `# area: <name>` section of the repository's `CODEOWNERS`. |
@@ -23,13 +23,18 @@ how maintainers use it is the [maintainer handbook](https://github.com/aurora-si
 | `door:one-way`, `door:two-way` | The door on the `Risk:` line. |
 
 `hold` and `blocked` are set by people (blocked on purpose) and keep a PR out of `ready-to-merge`; the bot never sets or removes them or any other label. It removes `hw-row-ok` (a maintainer's
-"I checked the row" override) when new commits arrive.
+"I checked the row" override) when new commits arrive, unless every file the PR changes is
+byte-identical at the new head and the commit the label was set on (for example a merge of `main`).
+If GitHub cannot answer, the label stays but does not count until it can.
 
 ## When it runs
 
 - On a push, a title/body/base edit, a `hold`/`blocked`/`hw-row-ok` label change, a review or a
   comment on a pull request (that pull request only). Other events are skipped without a runner,
   and a burst on one pull request collapses into one pending run.
+- When a workflow run for a pull request finishes (CI, `pr-text`, ...): an incremental sweep of
+  all open pull requests, so `ci-failing` and `ready-to-merge` follow CI without waiting for the
+  schedule. A burst of finished runs collapses into one pending sweep.
 - On a schedule for all open pull requests (linux and mesa every 30 minutes, other repositories
   every 3 hours at a minute picked from the repository name), incrementally: only pull requests whose head,
   CI state, mergeability, review decision, labels or update time changed are read again. A run

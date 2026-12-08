@@ -33,6 +33,32 @@ spec.loader.exec_module(F)
 HEAD = "027c9476464dc3f1a70b91501e94925df427d3a8"
 
 
+def test_detail_fetches_remaining_checks():
+    first = {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": "checks"}}
+    last = {"nodes": [{"__typename": "StatusContext", "context": "required", "state": "FAILURE",
+                       "targetUrl": "https://example.invalid/check"}], "pageInfo": {"hasNextPage": False}}
+
+    def gql(query, **variables):
+        if query == F.DETAIL_Q:
+            assert "CTX_NODES" not in query and "authorAssociation mergeStateStatus" in query
+            return {"repository": {"pullRequest": {"commits": {"nodes": [
+                {"commit": {"oid": HEAD, "statusCheckRollup": {"state": "FAILURE", "contexts": first}}}
+            ]}}}}
+        assert query == F.R.MORE_Q_FULL and variables["after"] == "checks"
+        return {"repository": {"object": {"statusCheckRollup": {"contexts": last}}}}
+
+    original = F.gql
+    try:
+        F.gql = gql
+        result = F.detail("linux", 3206)
+        assert F.R.ci_state(result)[0] == "failing"
+    finally:
+        F.gql = original
+
+
+test_detail_fetches_remaining_checks()
+
+
 def pr(body, comments=()):
     return {"body": body, "comments": {"nodes": [{"body": c} for c in comments]}}
 
@@ -93,6 +119,21 @@ open(lane, "w").write(
     "- 15:40 PEER-ROWS: mesa#900 re-run PASS, Verdict: MERGE\n")
 F.lane_holds()
 for key, want in (("mesa#1168", True), ("mesa#680", False), ("mesa#900", False)):
+    got = key in F.HOLDS
+    if got != want:
+        fail += 1
+        print(f"FAIL hold {key}: got {got}, want {want}")
+    else:
+        print(f"ok   hold {key} = {got}")
+
+open(lane, "w").write(
+    "- 15:41 PEER-ROWS: linux#3206 HOLD: second family untested. First family PASS, 0 failures.\n"
+    "- 15:42 PEER-ROWS: linux#3207 HOLD: both families pending.\n"
+    "- 15:43 PEER-ROWS: linux#3207 do not merge: second family untested. First family PASS, 0 failures.\n"
+    "- 15:44 PEER-ROWS: linux#3208 HOLD: rerun pending.\n"
+    "- 15:45 PEER-ROWS: linux#3208 re-run PASS, 0 failures.\n")
+F.lane_holds()
+for key, want in (("linux#3206", True), ("linux#3207", True), ("linux#3208", False)):
     got = key in F.HOLDS
     if got != want:
         fail += 1
