@@ -138,6 +138,16 @@ check("reusable-workflow pr-text failure + newer success = ok", C(CR("pr-text / 
 check("other check named like pr-text = failing", C(CR("pr-text-lint", "FAILURE", "T1"), CR("pr-text-lint", "SUCCESS", "T2")), "failing")
 check("pr-text failure alone = failing", C(CR("pr-text", "FAILURE")), "failing")
 check("cancelled + skipped = failing", C(CR("b", "CANCELLED", "T1"), CR("b", "SKIPPED", "T2")), "failing")
+skipped = [CR(name, "SKIPPED") for name in ("Apple build", "Host tests", "KUnit plan", "KUnit matrix")]
+check("skipped-only CI still requires a successful check", C(*skipped), "pending")
+check("neutral-only CI still requires a successful check", C(CR("build", "NEUTRAL")), "pending")
+check("only successful checks contribute to the count",
+      m.ci_state(pr([], checks=skipped + [CR("build", "SUCCESS"), CR("optional", "NEUTRAL")])),
+      ("ok", "1 check passed"))
+check("superseded checks do not inflate the count",
+      m.ci_state(pr([], checks=[CR("pr-text", "FAILURE", "T1"), CR("pr-text", "SUCCESS", "T2")])),
+      ("ok", "1 check passed"))
+check("no reported CI retains the hardware-only path", C(), "none")
 old = dict(CR("build", "CANCELLED"), databaseId=1)
 new = dict(CR("build", None, t=None, s="QUEUED"), databaseId=2)
 check("new queued rerun supersedes cancellation", C(old, new), "pending")

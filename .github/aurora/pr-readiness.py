@@ -459,6 +459,7 @@ def ci_state(pr):
     nodes = (((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("statusCheckRollup") or {})
     ctx = (nodes.get("contexts") or {}).get("nodes") or []
     failing, pending, passed = [], [], 0
+    skipped_or_neutral = False
     if (nodes.get("contexts") or {}).get("truncated"):
         pending.append(f"more than {len(ctx)} checks at this head (not all read)")
     # A cancelled run is not a verdict on the code. It is superseded when
@@ -493,16 +494,21 @@ def ci_state(pr):
             name = c["name"]
             if IGNORE_CHECKS.search(name):
                 continue
+            conclusion = c["conclusion"]
             if c["status"] != "COMPLETED":
                 pending.append(name)
-            elif c["conclusion"] == "CANCELLED" and superseded(c):
+            elif conclusion == "SUCCESS":
                 passed += 1
-            elif TEXT_CHECKS.match(name) and c["conclusion"] in ("FAILURE", "TIMED_OUT") and superseded(c):
-                passed += 1
-            elif c["conclusion"] in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
+            elif conclusion in ("SKIPPED", "NEUTRAL"):
+                skipped_or_neutral = True
+            elif conclusion == "CANCELLED" and superseded(c):
+                continue
+            elif TEXT_CHECKS.match(name) and conclusion in ("FAILURE", "TIMED_OUT") and superseded(c):
+                continue
+            elif conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE"):
                 failing.append(f"[{name}]({c.get('detailsUrl') or pr['url']})")
             else:
-                passed += 1
+                pending.append(name)
         else:
             name = c["context"]
             if IGNORE_CHECKS.search(name):
@@ -511,14 +517,18 @@ def ci_state(pr):
                 pending.append(name)
             elif c["state"] in ("FAILURE", "ERROR"):
                 failing.append(f"[{name}]({c.get('targetUrl') or pr['url']})")
-            else:
+            elif c["state"] == "SUCCESS":
                 passed += 1
+            else:
+                pending.append(name)
     if failing:
         return "failing", "failing: " + ", ".join(failing[:6])
     if pending:
         return "pending", "running: " + ", ".join(pending[:6])
     if passed:
         return "ok", f"{passed} check{'s' if passed != 1 else ''} passed"
+    if skipped_or_neutral:
+        return "pending", "no successful checks (skipped or neutral checks only)"
     when = ((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("committedDate") or ""
     if when and time.time() - calendar.timegm(time.strptime(when, "%Y-%m-%dT%H:%M:%SZ")) < 900:
         return "pending", "no checks reported yet for this head"
