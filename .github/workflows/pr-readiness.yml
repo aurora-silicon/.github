@@ -26,12 +26,38 @@ on:
         description: Ref of aurora-silicon/.github that holds pr-readiness.py
         type: string
         default: main
+      self-hosted:
+        description: >-
+          Run on the aurora-buildbox runners for events whose workflow file
+          comes from the default branch (same-repository pull_request_target,
+          default-branch schedule, workflow_dispatch and workflow_run, and
+          pull request comments by members). Every other event, and any event
+          while the repository variable AURORA_READINESS_RUNNER is 'hosted',
+          stays on ubuntu-latest. The caller's runner group must pin the
+          caller workflow at the default branch.
+        type: boolean
+        default: false
 
 permissions: {}
 
 jobs:
   readiness:
-    runs-on: ubuntu-latest
+    # API-only job (never checks out or runs pull request code). Routed to
+    # the buildbox only for the trusted events listed under inputs.self-hosted,
+    # which match the buildbox job-started hook; pull_request_review runs use
+    # the merge ref's workflow file, which the pinned runner group refuses.
+    runs-on: >-
+      ${{ (inputs.self-hosted && vars.AURORA_READINESS_RUNNER != 'hosted' &&
+           !endsWith(github.actor, '[bot]') &&
+           (((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+              github.event_name == 'workflow_run') &&
+             github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+            (github.event_name == 'pull_request_target' &&
+             github.event.pull_request.head.repo.full_name == github.repository) ||
+            (github.event_name == 'issue_comment' &&
+             github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+             contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
+          && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
