@@ -29,7 +29,8 @@ on:
       self-hosted:
         description: >-
           Run on the aurora-buildbox runners for events whose workflow file
-          comes from the default branch (same-repository pull_request_target,
+          comes from the default branch (same-repository pull_request_target
+          against the default branch,
           default-branch schedule and workflow_dispatch, and pull request
           comments by members). Every other event (workflow_run included),
           and any event
@@ -53,7 +54,8 @@ jobs:
            (((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
              github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
             (github.event_name == 'pull_request_target' &&
-             github.event.pull_request.head.repo.full_name == github.repository) ||
+             github.event.pull_request.head.repo.full_name == github.repository &&
+             github.event.pull_request.base.ref == github.event.repository.default_branch) ||
             (github.event_name == 'issue_comment' &&
              github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
              contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
