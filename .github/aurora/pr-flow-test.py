@@ -220,6 +220,25 @@ def fp_of(node):
     return "|".join(str(x) for x in (node["headRefOid"], node["updatedAt"], roll, node["mergeable"], node["reviewDecision"], []))
 
 
+# 12-09 linux#2416: readiness says ready, but pr-flow's strict row gate says rows owed.
+_ev = dict(ev_of("linux", 2416, H1 if "H1" in globals() else "a" * 40, approved=False), blockers=["hw-row"], rows_why="rows owed (PR text)")
+_got = F.needs_of(_ev, {})
+if _got[0] != "hw-row" or "rows owed" not in _got[1]:
+    fail += 1
+    print(f"FAIL needs_of: ready PR with strict hw-row blocker shows {_got}")
+else:
+    print("ok   needs_of: ready PR with rows owed is hw-row, not merge")
+_got = F.needs_of(dict(ev_of("linux", 2417, "a" * 40), blockers=["mergeable?"]), {})
+if _got[0] != "merge":
+    fail += 1
+    print(f"FAIL needs_of: ready PR with only mergeable? shows {_got}")
+else:
+    print("ok   needs_of: ready PR with only mergeable? is merge")
+
+
+kunit_proven_real = F.kunit_proven
+
+
 def run_main(prs, detail_fails=False, budget=600):
     """prs: [(ev, cached_fp_matches, armed_by_flow)]. Returns the recorded writes."""
     writes = []
@@ -255,6 +274,8 @@ def run_main(prs, detail_fails=False, budget=600):
         raise AssertionError("test tried to reach GitHub")
 
     F.call, F.token = fake_call, no_token
+    # These cases test arm/merge sequencing; the linux KUnit gate has its own cases.
+    F.kunit_proven = lambda ev: (True, "fixture: KUnit proven")
     for g in ("counts", "ARMED_PER_REPO", "repo_actions", "LIVE_ARMS"):
         if isinstance(getattr(F, g, None), dict):
             getattr(F, g).clear()
@@ -265,6 +286,7 @@ def run_main(prs, detail_fails=False, budget=600):
         F.main()
     finally:
         sys.argv = argv
+        F.kunit_proven = kunit_proven_real
     return writes
 
 
@@ -329,6 +351,54 @@ if "speakerguardd#54" not in open(cfg["queue_file"]).read():
     print("FAIL main: stale evaluation dropped from the queue")
 else:
     print("ok   main: stale evaluation still listed in the queue")
+
+
+# ---------------------------------------------------------------- SLA reassign skips non-collaborators
+# 12-09: ci-runner-canary#2/#4 SLA reassign to maralcbr hit HTTP 422 (not a collaborator) on every run.
+def assign_case(noncollab_refuses, state):
+    asked = []
+
+    def fake_call(method, path, body=None, kind="read", tries=4):
+        if path.endswith("/requested_reviewers") and method == "POST":
+            who = body["reviewers"][0]
+            asked.append(who)
+            if who in noncollab_refuses:
+                raise RuntimeError(f"POST {path}: HTTP 422: {{\"message\":\"Reviews may only be requested from collaborators. "
+                                   "One or more of the users or teams you specified is not a collaborator of the repo\"}}")
+        return {}
+
+    F.call = fake_call
+    F.counts.clear()
+    old = (F.NOW - F.dt.timedelta(hours=5)).isoformat()
+    ev = dict(ev_of("ci-runner-canary", 4, H1, ready=False, approved=False), ours=True, need_review=True,
+              author="RyanTheTide", requested=["DjDeveloperr"], req_at={"DjDeveloperr": old})
+    state["prs"]["ci-runner-canary#4"] = {"assigned": {"who": "DjDeveloperr", "kind": "user", "at": old, "head": H1},
+                                          "tried": ["DjDeveloperr"]}
+    F.assign_reviews([ev], state, {"DjDeveloperr": 9, "maralcbr": 8, "satchlj": 7}, {})
+    return asked, state["prs"]["ci-runner-canary#4"].get("assigned", {}).get("who")
+
+
+st = {"prs": {}}
+asked, got = assign_case({"maralcbr"}, st)
+if asked != ["maralcbr", "satchlj"] or got != "satchlj" or "maralcbr" not in st.get("noncollab", {}).get("ci-runner-canary", {}):
+    fail += 1
+    print(f"FAIL assign: non-collaborator 422 -> next person this run: asked {asked}, assigned {got}, state {st.get('noncollab')}")
+else:
+    print("ok   assign: non-collaborator 422 -> recorded, next person asked in the same run")
+st["prs"] = {}
+asked, got = assign_case(set(), st)
+if asked != ["satchlj"]:
+    fail += 1
+    print(f"FAIL assign: barred non-collaborator asked again on the next run: {asked}")
+else:
+    print("ok   assign: barred non-collaborator is not asked on the next run")
+st2 = {"prs": {}, "noncollab": {"ci-runner-canary": {"maralcbr": (F.NOW - F.dt.timedelta(days=8)).isoformat()}}}
+asked, got = assign_case(set(), st2)
+if asked != ["maralcbr"]:
+    fail += 1
+    print(f"FAIL assign: non-collaborator bar should expire after {F.NONCOLLAB_DAYS} days: {asked}")
+else:
+    print("ok   assign: non-collaborator bar expires (collaborator may have been added)")
 
 print(f"{'FAIL' if fail else 'PASS'}: {fail} failing")
 sys.exit(1 if fail else 0)

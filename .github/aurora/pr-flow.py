@@ -43,6 +43,7 @@ import argparse
 import datetime as dt
 import fcntl
 import importlib.util
+import base64
 import json
 import os
 import re
@@ -51,6 +52,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -398,6 +400,14 @@ def load_members(state):
     MEMBERS.update(c.get("logins", []))
 
 
+NONCOLLAB_DAYS = 7
+
+
+def barred(state, repo):
+    """Logins GitHub refused (HTTP 422, not a collaborator) on this repo in the last NONCOLLAB_DAYS days."""
+    return {u for u, at in state.get("noncollab", {}).get(repo, {}).items() if hours(ts(at)) < 24 * NONCOLLAB_DAYS}
+
+
 def pick(pool, load, caps, exclude):
     cands = [p for p in pool if p not in exclude and load.get(p, 0) < caps.get(p, caps.get("*", 10))]
     if not cands:
@@ -468,7 +478,7 @@ def oneline(text, n=280):
 
 # ---------------------------------------------------------------- actions
 
-EV_VERSION = 4  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
+EV_VERSION = 5  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
 HOLDS = {}  # PR key -> lane line that holds it (filled per run by lane_holds)
 EXPLICIT_HOLD_RE = re.compile(r"\bHOLD\b|do ?n[o']t merge|do-not-merge|rows? owed", re.I)
 HOLD_RE = re.compile(r"\bFAIL(ED|S|URES?)?\b|\bregress(ion|ed|es)\b|\breverted?\b", re.I)
@@ -591,11 +601,158 @@ def approved_at_head(ev):
     return any(r["state"] == "APPROVED" and r.get("oid") == ev["head"] for r in ev["reviews"].values())
 
 
+# ---------------------------------------------------------------- linux KUnit full matrix
+# linux#3738 plans the touched KUnit suites per PR. Before arming or merging a linux
+# PR that touches apple-build-kunit.yml's paths, the newest planned (or full) run at the head must be green; only
+# when no run exists at the head does an approved PR get the kunit-full label (12-01 merge bar).
+KUNIT_REPO = "linux"
+KUNIT_WF = ".github/workflows/apple-build-kunit.yml"
+KUNIT_SUITES = ["ane-boot", "ane-pm", "dcp-fabric", "dcp-topology", "asahi", "spi-hid-apple", "avd", "ave", "isp",
+                "jpeg", "prores", "scaler", "macsmc", "clpc", "apple-spmi-nvmem", "trusted-keys"]
+_kunit = {}  # (n, head) -> (True | False | None, why), this run only
+_kunit_paths = {}  # base branch -> [compiled globs]
+
+
+def _glob_re(g):
+    """GitHub paths-filter glob -> regex (** any depth, * within a segment)."""
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif g.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif g[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif g[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(g[i]), i + 1
+    return re.compile(out + r"\Z")
+
+
+def _kunit_globs(base):
+    """The pull_request_target paths of the KUnit workflow on the PR's base branch."""
+    if base not in _kunit_paths:
+        r = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/contents/{KUNIT_WF}?ref={urllib.parse.quote(base, safe='')}")
+        text = base64.b64decode(r["content"]).decode()
+        paths, block, inpaths = [], False, False
+        for line in text.splitlines():
+            if re.match(r"^  pull_request_target:", line):
+                block = True
+                continue
+            if block and re.match(r"^  \S", line):
+                break  # next trigger
+            if block and re.match(r"^    paths:", line):
+                inpaths = True
+                continue
+            if inpaths:
+                m = re.match(r"^      - +['\"]?([^'\"]+)['\"]? *$", line)
+                if m:
+                    paths.append(m.group(1))
+                elif re.match(r"^    \S", line):
+                    inpaths = False
+        if not paths:
+            raise RuntimeError(f"no pull_request_target paths in {KUNIT_WF}@{base}")
+        _kunit_paths[base] = [_glob_re(g) for g in paths]
+    return _kunit_paths[base]
+
+
+def full_attempt_verdict(runs, jobs_of, suites):
+    """runs: workflow runs of apple-build-kunit.yml for one head (id, created_at, run_attempt, status, conclusion).
+    jobs_of(run) -> that run's latest-attempt jobs (name, status, conclusion).
+    Newest first: a run that ran every suite (all 'KUnit <suite>' jobs present, not skipped) decides. A run is
+    passed over only when it is positively narrow: completed (success or failure, not cancelled), its 'KUnit plan'
+    job succeeded, and every KUnit job it has finished. Skipped event twins are ignored. Any other run (queued,
+    running, cancelled, or of unknown scope) blocks: an older pass never stands behind it. Returns (True|False, why)."""
+    newer_fail = []
+    for run in sorted(runs, key=lambda r: (r["created_at"], r.get("run_attempt", 1)), reverse=True):
+        if run.get("conclusion") == "skipped":
+            continue  # the event twin that did not run
+        if run.get("status") not in (None, "completed"):
+            return False, f"a newer KUnit attempt (run {run['id']}) is still {run.get('status')}"
+        jobs = jobs_of(run)
+        ks = {j["name"][6:]: (j.get("conclusion") or j.get("status")) for j in jobs
+              if j["name"].startswith("KUnit ") and j["name"][6:] in suites and j.get("conclusion") != "skipped"}
+        if len(ks) == len(suites):
+            bad = [f"{s}={ks[s]}" for s in suites if ks[s] != "success"]
+            if bad:
+                return False, f"newest full attempt (run {run['id']}) not green: " + " ".join(bad[:6])
+            if run.get("conclusion") != "success":
+                return False, f"newest full attempt (run {run['id']}) concluded {run.get('conclusion')}"
+            if newer_fail:
+                return False, "a newer narrow run failed: " + " ".join(newer_fail[:6])
+            return True, f"full attempt run {run['id']} passed all {len(suites)} suites"
+        plan_ok = any(j["name"] == "KUnit plan" and j.get("conclusion") == "success" for j in jobs)
+        finished = all(c in ("success", "failure", "timed_out") for c in ks.values())
+        if run.get("conclusion") in ("success", "failure") and plan_ok and finished:
+            bad = [f"{s}={c}" for s, c in ks.items() if c != "success"]
+            # 12-01 merge bar (COMMON-RULES 14:01): the fast gate is build + touched-area tests. The newest
+            # complete planned run at the head, with every suite it selected green, proves KUnit.
+            if not bad and not newer_fail and ks and run.get("conclusion") == "success":
+                return True, f"planned run {run['id']} passed its {len(ks)} selected suite(s)"
+            newer_fail += bad
+            continue  # positively narrow and red, or narrow with nothing run: its failures block
+        return False, f"KUnit attempt run {run['id']} is incomplete ({run.get('conclusion')}, {len(ks)}/{len(suites)} suites)"
+    if newer_fail:
+        return False, "the newest planned run failed: " + " ".join(newer_fail[:6])
+    return False, "no KUnit attempt at this head yet"
+
+
+def kunit_proven(ev):
+    """(True, why): no KUnit path touched, or the newest full attempt of the KUnit workflow at the head
+    passed every suite (older passes never count); (False, why): not yet;
+    (None, why): cannot tell. Only linux; anything but True keeps the PR from being armed or merged."""
+    if ev["repo"] != KUNIT_REPO:
+        return True, ""
+    key = (ev["n"], ev["head"])
+    if key in _kunit:
+        return _kunit[key]
+    try:
+        files = []
+        for page in range(1, 31):
+            got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/pulls/{ev['n']}/files?per_page=100&page={page}")
+            files += [f["filename"] for f in got] + [f["previous_filename"] for f in got if f.get("previous_filename")]
+            if len(got) < 100:
+                break
+        else:
+            raise RuntimeError("3000+ changed files")
+        globs = _kunit_globs(ev["base"])
+        if not any(g.match(f) for f in files for g in globs):
+            res = (True, "no KUnit path")
+        else:
+            runs = []
+            for page in range(1, 4):
+                got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/actions/workflows/{KUNIT_WF.rsplit('/', 1)[1]}/runs"
+                                  f"?head_sha={ev['head']}&per_page=100&page={page}")["workflow_runs"]
+                runs += got
+                if len(got) < 100:
+                    break
+            else:
+                raise RuntimeError("300+ workflow runs for one head")
+
+            def jobs_of(r):
+                out = []
+                for page in range(1, 4):
+                    got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/actions/runs/{r['id']}/jobs?filter=latest&per_page=100&page={page}")["jobs"]
+                    out += got
+                    if len(got) < 100:
+                        return out
+                raise RuntimeError(f"300+ jobs in run {r['id']}")
+            ok, why = full_attempt_verdict(runs, jobs_of, KUNIT_SUITES)
+            res = (True, why) if ok else (False, "KUnit full matrix not proven: " + why)
+    except (RuntimeError, KeyError, ValueError) as e:
+        res = (None, f"KUnit full matrix unknown ({e})")
+    _kunit[key] = res
+    return res
+
+
 def can_arm(ev):
     """Everything but the approval holds, and auto-merge exists for this repo."""
     if f"{ev['repo']}#{ev['n']}" in HOLDS:
         return False
-    return (not ev["private"] and not ev["blockers"] and not ev.get("manual")) and ev["ci"] in ("ok", "none")
+    if not ((not ev["private"] and not ev["blockers"] and not ev.get("manual")) and ev["ci"] in ("ok", "none")):
+        return False
+    return kunit_proven(ev)[0] is True  # last: only asked when everything else holds
 
 
 ARMED_PER_REPO = {}  # serial repo -> PRs armed by pr-flow kept this run (the oldest)
@@ -630,6 +787,12 @@ def _merge_actions(ev, st, merged_log):
     if not ev["auto"] and armed:
         st.pop("armed", None)  # someone disarmed it, or GitHub did after a push
     if not can_arm(ev):
+        kf = _kunit.get((ev["n"], ev["head"]))
+        # Only start the full matrix when no KUnit run exists at the head at all (12-01: planned runs suffice).
+        if (kf and kf[0] is False and kf[1].endswith("no KUnit attempt at this head yet") and "kunit-full" not in ev["labels"]
+                and (ev["decision"] == "APPROVED" or approved_at_head(ev))):
+            write("label", f"{key} (kunit-full: {kf[1]})", lambda: call(
+                "POST", f"/repos/{ORG}/{ev['repo']}/issues/{ev['n']}/labels", {"labels": ["kunit-full"]}, kind="write"))
         return
     serial = ev["repo"] in CFG.get("serial_repos", [])
     if repo_actions.get(ev["repo"], 0) >= CFG.get("merges_per_repo_per_run", 1):
@@ -669,7 +832,9 @@ def needs_of(ev, st):
     b = ev["blockers"]
     if "base" in b:
         return "base", f"stacked on `{ev['base']}`: retarget to the default branch after its base lands"
-    if ev["ready"]:
+    # readiness's "ready" uses its own, looser row check; pr-flow's strict blockers
+    # (rows owed, one-Mac rows) must not be shown as "merge now" (linux#2416, 12-09).
+    if ev["ready"] and not [x for x in b if x != "mergeable?"]:
         if ev.get("manual"):
             return "merge (by hand)", f"a maintainer ({ev['manual']})"
         return "merge", "auto-merge armed" if ev["auto"] else "merge now"
@@ -736,7 +901,7 @@ def assign_reviews(evs, state, active, index):
                 lane = (a or {}).get("who") if (a or {}).get("kind") == "lane" else CFG["reviewer_lanes"][0]
                 lane_lines.setdefault(lane, []).append(f"RE-REVIEW {ev['url']} at {ev['head'][:8]} (delta since your {r['state'].lower()} review: {cmp})")
                 done[who] = ev["head"]
-            elif who in active or who in CFG.get("rerequest_ok", []):
+            elif (who in active or who in CFG.get("rerequest_ok", [])) and who not in barred(state, ev["repo"]):
                 def go(who=who, cmp=cmp, ev=ev, oid=r["oid"]):
                     if who not in ev["requested"]:
                         call("POST", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [who]})
@@ -773,20 +938,34 @@ def assign_reviews(evs, state, active, index):
         else:
             pool, kind = lanes, "lane"
         caps = CFG["human_caps"] if kind == "user" else CFG["lane_caps"]
-        excl = {ev["author"]} | tried | ({a["who"]} if a else set())
-        who = pick(pool, load, caps, excl) or pick(pool, load, caps, {ev["author"]} | ({a["who"]} if a else set()))
-        if not who:
-            continue
         prev = a["who"] if a else None
-        if kind == "user":
+        base_excl = {ev["author"]} | ({prev} if prev else set())
+        who = None
+        for _ in range(3):
+            # People GitHub refused as non-collaborators of this repo stay out of its pool (a 422 every run otherwise).
+            bar = barred(state, ev["repo"]) if kind == "user" else set()
+            who = pick(pool, load, caps, base_excl | tried | bar) or pick(pool, load, caps, base_excl | bar)
+            if not who or kind != "user":
+                break
             def go(who=who, ev=ev, prev=prev):
-                call("POST", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [who]})
+                try:
+                    call("POST", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [who]})
+                except RuntimeError as e:
+                    if "HTTP 422" in str(e) and "not a collaborator" in str(e):
+                        state.setdefault("noncollab", {}).setdefault(ev["repo"], {})[who] = NOW.isoformat()
+                    raise
                 if prev and prev not in CFG["reviewer_lanes"]:
                     call("DELETE", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [prev]})
             r = write("request", f"{key} -> {who}" + (f" (SLA, was {prev})" if prev else ""), go)
-            if r not in ("ok", "dry"):
-                continue
-        else:
+            if r in ("ok", "dry"):
+                break
+            if who not in barred(state, ev["repo"]):
+                who = None
+                break
+            who = None  # refused as a non-collaborator: try the next person in this run
+        if not who:
+            continue
+        if kind != "user":
             why = "ready except review" if not ev["blockers"] else "needs " + ",".join(ev["blockers"]) + " too"
             lane_lines.setdefault(who, []).append(
                 f"REVIEW {ev['url']} at {ev['head'][:8]} by {ev['author']} ({why}; SLA {sla} h, by {(dt.datetime.now(TZ) + dt.timedelta(hours=sla)).strftime('%H:%M')})"

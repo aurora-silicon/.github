@@ -130,7 +130,24 @@ check("same name other app = failing", C(CR("build", "CANCELLED", "T1"), CR("bui
 check("no workflow identity = failing", C(CR("b", "CANCELLED", "T1", wf=None), CR("b", "SUCCESS", "T2", wf=None)), "failing")
 check("cancelled alone = failing", C(CR("pr-text", "CANCELLED")), "failing")
 check("failure + newer success twin = failing", C(CR("build", "FAILURE", "T1"), CR("build", "SUCCESS", "T2")), "failing")
+check("pr-text failure + newer success = ok", C(CR("pr-text", "FAILURE", "T1"), CR("pr-text", "SUCCESS", "T2")), "ok")
+check("pr-text success then newer failure = failing", C(CR("pr-text", "SUCCESS", "T1"), CR("pr-text", "FAILURE", "T2")), "failing")
+check("pr-text failure + newer queued run = pending", C(dict(CR("pr-text", "FAILURE"), databaseId=1), dict(CR("pr-text", None, t=None, s="QUEUED"), databaseId=2)), "pending")
+check("pr-text failure from another workflow = failing", C(CR("pr-text", "FAILURE", "T1", wf="x.yml"), CR("pr-text", "SUCCESS", "T2", wf="y.yml")), "failing")
+check("reusable-workflow pr-text failure + newer success = ok", C(CR("pr-text / pr-text", "FAILURE", "T1"), CR("pr-text / pr-text", "SUCCESS", "T2")), "ok")
+check("other check named like pr-text = failing", C(CR("pr-text-lint", "FAILURE", "T1"), CR("pr-text-lint", "SUCCESS", "T2")), "failing")
+check("pr-text failure alone = failing", C(CR("pr-text", "FAILURE")), "failing")
 check("cancelled + skipped = failing", C(CR("b", "CANCELLED", "T1"), CR("b", "SKIPPED", "T2")), "failing")
+skipped = [CR(name, "SKIPPED") for name in ("Apple build", "Host tests", "KUnit plan", "KUnit matrix")]
+check("skipped-only CI still requires a successful check", C(*skipped), "pending")
+check("neutral-only CI still requires a successful check", C(CR("build", "NEUTRAL")), "pending")
+check("only successful checks contribute to the count",
+      m.ci_state(pr([], checks=skipped + [CR("build", "SUCCESS"), CR("optional", "NEUTRAL")])),
+      ("ok", "1 check passed"))
+check("superseded checks do not inflate the count",
+      m.ci_state(pr([], checks=[CR("pr-text", "FAILURE", "T1"), CR("pr-text", "SUCCESS", "T2")])),
+      ("ok", "1 check passed"))
+check("no reported CI retains the hardware-only path", C(), "none")
 old = dict(CR("build", "CANCELLED"), databaseId=1)
 new = dict(CR("build", None, t=None, s="QUEUED"), databaseId=2)
 check("new queued rerun supersedes cancellation", C(old, new), "pending")
