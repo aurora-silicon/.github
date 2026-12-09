@@ -30,8 +30,9 @@ on:
         description: >-
           Run on the aurora-buildbox runners for events whose workflow file
           comes from the default branch (same-repository pull_request_target,
-          default-branch schedule, workflow_dispatch and workflow_run, and
-          pull request comments by members). Every other event, and any event
+          default-branch schedule and workflow_dispatch, and pull request
+          comments by members). Every other event (workflow_run included),
+          and any event
           while the repository variable AURORA_READINESS_RUNNER is 'hosted',
           stays on ubuntu-latest. The caller's runner group must pin the
           caller workflow at the default branch.
@@ -49,8 +50,7 @@ jobs:
     runs-on: >-
       ${{ (inputs.self-hosted && vars.AURORA_READINESS_RUNNER != 'hosted' &&
            !endsWith(github.actor, '[bot]') &&
-           (((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-              github.event_name == 'workflow_run') &&
+           (((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
              github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
             (github.event_name == 'pull_request_target' &&
              github.event.pull_request.head.repo.full_name == github.repository) ||
