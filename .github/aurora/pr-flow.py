@@ -400,6 +400,14 @@ def load_members(state):
     MEMBERS.update(c.get("logins", []))
 
 
+NONCOLLAB_DAYS = 7
+
+
+def barred(state, repo):
+    """Logins GitHub refused (HTTP 422, not a collaborator) on this repo in the last NONCOLLAB_DAYS days."""
+    return {u for u, at in state.get("noncollab", {}).get(repo, {}).items() if hours(ts(at)) < 24 * NONCOLLAB_DAYS}
+
+
 def pick(pool, load, caps, exclude):
     cands = [p for p in pool if p not in exclude and load.get(p, 0) < caps.get(p, caps.get("*", 10))]
     if not cands:
@@ -893,7 +901,7 @@ def assign_reviews(evs, state, active, index):
                 lane = (a or {}).get("who") if (a or {}).get("kind") == "lane" else CFG["reviewer_lanes"][0]
                 lane_lines.setdefault(lane, []).append(f"RE-REVIEW {ev['url']} at {ev['head'][:8]} (delta since your {r['state'].lower()} review: {cmp})")
                 done[who] = ev["head"]
-            elif who in active or who in CFG.get("rerequest_ok", []):
+            elif (who in active or who in CFG.get("rerequest_ok", [])) and who not in barred(state, ev["repo"]):
                 def go(who=who, cmp=cmp, ev=ev, oid=r["oid"]):
                     if who not in ev["requested"]:
                         call("POST", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [who]})
@@ -930,20 +938,34 @@ def assign_reviews(evs, state, active, index):
         else:
             pool, kind = lanes, "lane"
         caps = CFG["human_caps"] if kind == "user" else CFG["lane_caps"]
-        excl = {ev["author"]} | tried | ({a["who"]} if a else set())
-        who = pick(pool, load, caps, excl) or pick(pool, load, caps, {ev["author"]} | ({a["who"]} if a else set()))
-        if not who:
-            continue
         prev = a["who"] if a else None
-        if kind == "user":
+        base_excl = {ev["author"]} | ({prev} if prev else set())
+        who = None
+        for _ in range(3):
+            # People GitHub refused as non-collaborators of this repo stay out of its pool (a 422 every run otherwise).
+            bar = barred(state, ev["repo"]) if kind == "user" else set()
+            who = pick(pool, load, caps, base_excl | tried | bar) or pick(pool, load, caps, base_excl | bar)
+            if not who or kind != "user":
+                break
             def go(who=who, ev=ev, prev=prev):
-                call("POST", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [who]})
+                try:
+                    call("POST", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [who]})
+                except RuntimeError as e:
+                    if "HTTP 422" in str(e) and "not a collaborator" in str(e):
+                        state.setdefault("noncollab", {}).setdefault(ev["repo"], {})[who] = NOW.isoformat()
+                    raise
                 if prev and prev not in CFG["reviewer_lanes"]:
                     call("DELETE", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/requested_reviewers", {"reviewers": [prev]})
             r = write("request", f"{key} -> {who}" + (f" (SLA, was {prev})" if prev else ""), go)
-            if r not in ("ok", "dry"):
-                continue
-        else:
+            if r in ("ok", "dry"):
+                break
+            if who not in barred(state, ev["repo"]):
+                who = None
+                break
+            who = None  # refused as a non-collaborator: try the next person in this run
+        if not who:
+            continue
+        if kind != "user":
             why = "ready except review" if not ev["blockers"] else "needs " + ",".join(ev["blockers"]) + " too"
             lane_lines.setdefault(who, []).append(
                 f"REVIEW {ev['url']} at {ev['head'][:8]} by {ev['author']} ({why}; SLA {sla} h, by {(dt.datetime.now(TZ) + dt.timedelta(hours=sla)).strftime('%H:%M')})"
