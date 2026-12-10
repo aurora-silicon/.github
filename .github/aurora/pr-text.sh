@@ -4,8 +4,10 @@
 # its files: the body has the two lines of agent-guidelines
 # policy/pr-structure.md that CI enforces ('Tested:' and 'Risk:' with the
 # door and the Macs), and the title, body and the author's own commit
-# messages carry no AI attribution lines. Pull requests created before
-# STRUCTURE_SINCE, and drafts, get the findings as warnings only.
+# messages carry no AI attribution lines, and each of the author's
+# non-merge commits has a Signed-off-by trailer. Pull requests created before
+# STRUCTURE_SINCE, and drafts, get the findings as warnings only; so do
+# missing sign-offs on pull requests created before SIGNOFF_SINCE.
 #
 # Usage: pr-text.sh
 #
@@ -15,8 +17,11 @@
 #   PR_DRAFT=true       draft, warn only
 #   STRUCTURE_SINCE     enforce on PRs created at or after this time
 #                       (default 2026-11-25T00:00:00Z)
+#   SIGNOFF_SINCE       enforce sign-offs on PRs created at or after this
+#                       time (default 2026-12-11T00:00:00Z)
 #   COMMITS_FILE        the author's commit messages, each starting with a
-#                       line "commit <sha>"
+#                       line "commit <sha>", or "commit <sha> merge" for a
+#                       merge commit (merges need no sign-off)
 #
 # Self-test: bash .github/aurora/pr-text-test.sh
 set -u -o pipefail
@@ -66,7 +71,7 @@ pr_field() {
 }
 
 pr_text() {
-	local body title enforce=1 errs=() tested risk macs line f
+	local body title enforce=1 errs=() warns=() tested risk macs line f
 	title=${PR_TITLE:-}
 	body=$(printf '%s' "${PR_BODY:-}" | tr -d '\r' | strip_html_comments)
 	if [ "${PR_DRAFT:-false}" = true ]; then enforce=0; fi
@@ -98,9 +103,29 @@ pr_text() {
 	if [ -n "${COMMITS_FILE:-}" ] && [ -s "$COMMITS_FILE" ]; then
 		while IFS= read -r line; do
 			errs+=("AI attribution in commit ${line%%: *}: '${line#*: }'. Commits carry the human author and Signed-off-by only: amend it if the branch is yours alone, else recreate the commit without the line on a new branch and open a new PR (never force-push a shared branch).")
-		done < <(awk '/^commit [0-9a-f]+$/ { c = substr($2, 1, 12); next } { print c ": " $0 }' "$COMMITS_FILE" |
+		done < <(awk '/^commit [0-9a-f]+( merge)?$/ { c = substr($2, 1, 12); next } { print c ": " $0 }' "$COMMITS_FILE" |
 			grep -i -E "^[0-9a-f]*: ${ATTRIB_RE#^}" || true)
+
+		# Sign-off (DCO): every non-merge commit of the author carries a
+		# "Signed-off-by: Name <address>" trailer.
+		local unsigned=()
+		while IFS= read -r line; do unsigned+=("$line"); done < <(awk '
+			/^commit [0-9a-f]+( merge)?$/ {
+				if (c != "" && !m && !s) print c
+				c = substr($2, 1, 12); m = ($3 == "merge"); s = 0; next
+			}
+			/^Signed-off-by:[ \t]*[^<[:space:]][^<]*<[^>@[:space:]]+@[^>[:space:]]+>[ \t]*$/ { s = 1 }
+			END { if (c != "" && !m && !s) print c }' "$COMMITS_FILE")
+		for line in ${unsigned[@]+"${unsigned[@]}"}; do
+			f="Commit $line has no 'Signed-off-by: Name <address>' trailer. Add it with 'git commit --amend -s' (or 'git rebase --signoff <base>' for several) and push."
+			if [ -n "${PR_CREATED:-}" ] && [[ "$PR_CREATED" < "${SIGNOFF_SINCE:-2026-12-11T00:00:00Z}" ]]; then
+				warns+=("$f")
+			else
+				errs+=("$f")
+			fi
+		done
 	fi
+	for f in ${warns[@]+"${warns[@]}"}; do printf '::warning title=PR text::%s\n' "$f"; done
 
 	if [ ${#errs[@]} -eq 0 ]; then
 		log "PR text follows $STRUCTURE_DOC"

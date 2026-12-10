@@ -11,7 +11,7 @@ count=0
 check() { count=$((count + 1)); if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 
 echo "# pull request text (pr-text)"
-text() { STRUCTURE_SINCE=2026-11-25T00:00:00Z PR_CREATED=${CREATED:-2026-11-26T00:00:00Z} bash "$SCRIPT" >/dev/null 2>&1; }
+text() { STRUCTURE_SINCE=2026-11-25T00:00:00Z SIGNOFF_SINCE=${SIGNOFF_SINCE:-2026-11-25T00:00:00Z} PR_CREATED=${CREATED:-2026-11-26T00:00:00Z} bash "$SCRIPT" >/dev/null 2>&1; }
 GOOD='**What:** admit the fourth T6040 firmware image so J616s gets a render node. Fixes #12
 
 **Tested:** J616s (T6040) at `3f2a9c1`: GPU up on two boots, 0 failed units.
@@ -61,11 +61,25 @@ check "Copilot co-author fails" '! PR_BODY="$GOOD
 Co-authored-by: Copilot <175728472+Copilot@users.noreply.github.com>" text'
 check "agent co-author in a commit fails" '! COMMITS_FILE="$WORK/agent" PR_BODY="$GOOD" text'
 check "human co-author in a commit passes" 'COMMITS_FILE="$WORK/human" PR_BODY="$GOOD" text'
+printf "commit 1111111111111111\nfix\n\nNo trailer here.\n" > "$WORK/unsigned"
+printf "commit 2222222222222222 merge\nMerge branch 'main' into topic\n" > "$WORK/merge"
+printf "commit 3333333333333333\nfix\n\nSigned-off-by: A\n" > "$WORK/noaddr"
+cat "$WORK/human" "$WORK/unsigned" > "$WORK/mixed"
+cat "$WORK/human" "$WORK/merge" > "$WORK/human-merge"
+printf "commit 4444444444444444\nfix\n\nSigned-off-by: A <a@example.org>\n\nmore text\n" > "$WORK/midsigned"
+check "commit without Signed-off-by fails" '! COMMITS_FILE="$WORK/unsigned" PR_BODY="$GOOD" text'
+check "one unsigned commit among signed ones fails" '! COMMITS_FILE="$WORK/mixed" PR_BODY="$GOOD" text'
+check "unsigned merge commit passes" 'COMMITS_FILE="$WORK/human-merge" PR_BODY="$GOOD" text'
+check "Signed-off-by without an address fails" '! COMMITS_FILE="$WORK/noaddr" PR_BODY="$GOOD" text'
+check "Signed-off-by anywhere in the message passes" 'COMMITS_FILE="$WORK/midsigned" PR_BODY="$GOOD" text'
+check "unsigned commit on a PR opened before SIGNOFF_SINCE only warns" 'SIGNOFF_SINCE=2026-12-01T00:00:00Z COMMITS_FILE="$WORK/unsigned" PR_BODY="$GOOD" text'
+check "unsigned commit on a draft only warns" 'PR_DRAFT=true COMMITS_FILE="$WORK/unsigned" PR_BODY="$GOOD" text'
+check "unsigned commit message reaches the output" '(out=$(COMMITS_FILE="$WORK/unsigned" PR_BODY="$GOOD" STRUCTURE_SINCE=2026-11-25T00:00:00Z SIGNOFF_SINCE=2026-11-25T00:00:00Z PR_CREATED=2026-11-26T00:00:00Z bash "$SCRIPT" 2>&1 || true); printf "%s" "$out" | grep -q "Commit 111111111111 has no")'
 check "older pull request only warns" 'CREATED=2026-11-20T00:00:00Z PR_BODY="hello" text'
 check "draft only warns" 'PR_DRAFT=true PR_BODY="hello" text'
 check "ready new pull request without the lines fails" '! PR_BODY="hello" text'
 
 # A check that passes everything is worse than no check: the workflow
 # relies on these to fail loudly.
-[ "$count" -ge 22 ] || { echo "FAIL only $count checks ran"; fail=1; }
+[ "$count" -ge 30 ] || { echo "FAIL only $count checks ran"; fail=1; }
 exit $fail
