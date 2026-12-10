@@ -3,8 +3,9 @@
 # .github/workflows/pr-text.yml. It checks the pull request's text, not
 # its files: the body has the two lines of agent-guidelines
 # policy/pr-structure.md that CI enforces ('Tested:' and 'Risk:' with the
-# door and the Macs), and the title, body and the author's own commit
-# messages carry no AI attribution lines. Pull requests created before
+# door and the Macs), the title, body and the author's own commit
+# messages carry no AI attribution lines, and each of the author's own
+# non-merge commits carries a Signed-off-by: trailer (DCO). Pull requests created before
 # STRUCTURE_SINCE, and drafts, get the findings as warnings only.
 #
 # Usage: pr-text.sh
@@ -16,7 +17,8 @@
 #   STRUCTURE_SINCE     enforce on PRs created at or after this time
 #                       (default 2026-11-25T00:00:00Z)
 #   COMMITS_FILE        the author's commit messages, each starting with a
-#                       line "commit <sha>"
+#                       line "commit <sha>" ("merge <sha>" for a merge
+#                       commit, which needs no Signed-off-by)
 #
 # Self-test: bash .github/aurora/pr-text-test.sh
 set -u -o pipefail
@@ -98,8 +100,17 @@ pr_text() {
 	if [ -n "${COMMITS_FILE:-}" ] && [ -s "$COMMITS_FILE" ]; then
 		while IFS= read -r line; do
 			errs+=("AI attribution in commit ${line%%: *}: '${line#*: }'. Commits carry the human author and Signed-off-by only: amend it if the branch is yours alone, else recreate the commit without the line on a new branch and open a new PR (never force-push a shared branch).")
-		done < <(awk '/^commit [0-9a-f]+$/ { c = substr($2, 1, 12); next } { print c ": " $0 }' "$COMMITS_FILE" |
+		done < <(awk '/^(commit|merge) [0-9a-f]+$/ { c = substr($2, 1, 12); next } { print c ": " $0 }' "$COMMITS_FILE" |
 			grep -i -E "^[0-9a-f]*: ${ATTRIB_RE#^}" || true)
+		# DCO: every non-merge commit of the author's carries a
+		# Signed-off-by: trailer with a name and an address.
+		while IFS= read -r line; do
+			errs+=("Commit $line has no 'Signed-off-by: Name <email>' line (DCO). On a branch only you push to, add it with 'git commit --amend -s' (or 'git rebase --signoff'). If others have pushed to the branch, post your DCO line for that commit as a PR comment instead, and the merge commit will carry it.")
+		done < <(awk '
+			function done_one() { if (c != "" && !merge && !signed) print c }
+			/^(commit|merge) [0-9a-f]+$/ { done_one(); c = substr($2, 1, 12); merge = ($1 == "merge"); signed = 0; next }
+			tolower($0) ~ /^signed-off-by:[ \t]*[^ \t<][^<]*<[^>@]+@[^>]+>[ \t]*$/ { signed = 1 }
+			END { done_one() }' "$COMMITS_FILE")
 	fi
 
 	if [ ${#errs[@]} -eq 0 ]; then
