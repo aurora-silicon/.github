@@ -2,7 +2,8 @@ name: pr-text
 
 # Reusable PR text check for every Aurora Silicon repository: the 'Tested:'
 # and 'Risk:' lines of agent-guidelines policy/pr-structure.md, and no AI
-# attribution in the title, body or the author's own commits.
+# attribution in the title, body, the author's own commits or the lines a PR
+# adds to patch files (*.patch, *.diff).
 # The logic is .github/aurora/pr-text.sh in this repository (one copy for
 # the whole org, self-tested by pr-text-selftest.yml). If that script is
 # missing or stops rejecting a bad body, the check fails; it never skips.
@@ -13,7 +14,7 @@ on:
   workflow_call:
     inputs:
       since:
-        description: PRs created before this time get warnings only
+        description: PRs created before this time get structure warnings only; commits authored before it are not checked
         type: string
         default: "2026-11-25T00:00:00Z"
       tool-ref:
@@ -82,6 +83,23 @@ jobs:
               "\(if (.parents | length) > 1 then "merge" else "commit" end) \(.sha)\n\(.commit.message)"
             ' > "$RUNNER_TEMP/commits"
 
+      - name: Collect lines added to patch files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          # Shipped .patch files keep their own headers; an Assisted-by line
+          # there is published like a commit trailer. Large files without a
+          # 'patch' field in the API are skipped.
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate |
+            jq -rs '
+              .[][] | select(.filename | test("\\.(patch|diff)$")) |
+              .filename as $f | (.patch // "") | split("\n")[] |
+              select(startswith("+") and (startswith("+++") | not)) |
+              "\($f): \(.[1:])"
+            ' > "$RUNNER_TEMP/patch-lines"
+
       - name: Check the pull request text
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
@@ -90,4 +108,5 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           STRUCTURE_SINCE: ${{ inputs.since }}
           COMMITS_FILE: ${{ runner.temp }}/commits
+          PATCH_LINES_FILE: ${{ runner.temp }}/patch-lines
         run: bash .canon-policy/.github/aurora/pr-text.sh
