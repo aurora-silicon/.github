@@ -66,6 +66,8 @@ printf "merge 1234567890abcdef\nMerge branch 'main' into topic\n" > "$WORK/merge
 printf "commit 1234567890abcdef\nfix\n\nSigned-off-by: A\n" > "$WORK/noaddr"
 check "commit without Signed-off-by fails" '! COMMITS_FILE="$WORK/unsigned" PR_BODY="$GOOD" text'
 check "Signed-off-by without an address fails" '! COMMITS_FILE="$WORK/noaddr" PR_BODY="$GOOD" text'
+printf "commit 1234567890abcdef\r\nfix\r\n\r\nSigned-off-by: A <a@example.org>\r\n" > "$WORK/crlf"
+check "signed commit with CRLF line endings passes" 'COMMITS_FILE="$WORK/crlf" PR_BODY="$GOOD" text'
 check "merge commit without Signed-off-by passes" 'COMMITS_FILE="$WORK/merge" PR_BODY="$GOOD" text'
 check "unsigned commit in an older pull request only warns" 'CREATED=2026-11-20T00:00:00Z COMMITS_FILE="$WORK/unsigned" PR_BODY="$GOOD" text'
 check "older pull request only warns" 'CREATED=2026-11-20T00:00:00Z PR_BODY="hello" text'
@@ -74,5 +76,5 @@ check "ready new pull request without the lines fails" '! PR_BODY="hello" text'
 
 # A check that passes everything is worse than no check: the workflow
 # relies on these to fail loudly.
-[ "$count" -ge 26 ] || { echo "FAIL only $count checks ran"; fail=1; }
+[ "$count" -ge 27 ] || { echo "FAIL only $count checks ran"; fail=1; }
 exit $fail

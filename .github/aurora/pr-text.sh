@@ -105,11 +105,11 @@ pr_text() {
 		# DCO: every non-merge commit of the author's carries a
 		# Signed-off-by: trailer with a name and an address.
 		while IFS= read -r line; do
-			errs+=("Commit $line has no 'Signed-off-by: Name <email>' line (DCO). On a branch only you push to, add it with 'git commit --amend -s' (or 'git rebase --signoff'). If others have pushed to the branch, post your DCO line for that commit as a PR comment instead, and the merge commit will carry it.")
+			errs+=("Commit $line has no 'Signed-off-by: Name <email>' line (DCO). Add it with 'git commit --amend -s' (or 'git rebase --signoff') if the branch is yours alone, else recreate the commit with -s on a new branch and open a new PR (never force-push a shared branch).")
 		done < <(awk '
 			function done_one() { if (c != "" && !merge && !signed) print c }
 			/^(commit|merge) [0-9a-f]+$/ { done_one(); c = substr($2, 1, 12); merge = ($1 == "merge"); signed = 0; next }
-			tolower($0) ~ /^signed-off-by:[ \t]*[^ \t<][^<]*<[^>@]+@[^>]+>[ \t]*$/ { signed = 1 }
+			tolower($0) ~ /^signed-off-by:[ \t]*[^ \t<][^<]*<[^>@]+@[^>]+>[ \t\r]*$/ { signed = 1 }
 			END { done_one() }' "$COMMITS_FILE")
 	fi
 
@@ -119,7 +119,7 @@ pr_text() {
 	fi
 	if [ "$enforce" = 1 ]; then
 		for f in "${errs[@]}"; do printf '::error title=PR text::%s\n' "$f"; done
-		log "Edit the PR description; the check re-runs on every edit. Guide: $STRUCTURE_DOC"
+		log "Fix the PR description or the commits named above; the check re-runs on every edit and push. Guide: $STRUCTURE_DOC"
 		return 1
 	fi
 	for f in "${errs[@]}"; do printf '::warning title=PR text::%s\n' "$f"; done
