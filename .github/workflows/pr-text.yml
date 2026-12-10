@@ -79,7 +79,7 @@ jobs:
               ($published | split("\n")) as $excluded |
               .[][] | select(.author.login == env.AUTHOR) |
               select(.sha as $sha | $excluded | index($sha) == null) |
-              "commit \(.sha)\n\(.commit.message)"
+              "\(if (.parents | length) > 1 then "merge" else "commit" end) \(.sha)\n\(.commit.message)"
             ' > "$RUNNER_TEMP/commits"
 
       - name: Check the pull request text
