@@ -67,7 +67,6 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          SINCE: ${{ inputs.since }}
         shell: bash
         run: |
           # Owner-reviewed lists contain only commits already published before
@@ -81,8 +80,7 @@ jobs:
               ($published | split("\n")) as $excluded |
               .[][] | select(.author.login == env.AUTHOR) |
               select(.sha as $sha | $excluded | index($sha) == null) |
-              select(.commit.author.date >= env.SINCE) |
-              "commit \(.sha)\n\(.commit.message)"
+              "\(if (.parents | length) > 1 then "merge" else "commit" end) \(.sha)\n\(.commit.message)"
             ' > "$RUNNER_TEMP/commits"
 
       - name: Collect lines added to patch files
