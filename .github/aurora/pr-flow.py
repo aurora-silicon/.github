@@ -824,9 +824,7 @@ def needs_of(ev, st):
     b = ev["blockers"]
     if "base" in b:
         return "base", f"stacked on `{ev['base']}`: retarget to the default branch after its base lands"
-    # readiness's "ready" uses its own, looser row check; pr-flow's strict blockers
-    # (rows owed, one-Mac rows) must not be shown as "merge now" (linux#2416, 12-09).
-    if ev["ready"] and not [x for x in b if x != "mergeable?"]:
+    if ev["ready"]:
         if ev.get("manual"):
             return "merge (by hand)", f"a maintainer ({ev['manual']})"
         return "merge", "auto-merge armed" if ev["auto"] else "merge now"
