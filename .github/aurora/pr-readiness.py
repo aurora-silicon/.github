@@ -240,20 +240,21 @@ query($owner:String!,$name:String!,$n:Int!,$before:String!){
 """
 
 
-def detail(owner, name, n):
+def detail(owner, name, n, *, query_full=DETAIL_Q_FULL, query_basic=DETAIL_Q_BASIC, fetch=None):
+    fetch = fetch or graphql
     d = None
     if full_checks[0]:
         try:
-            d = graphql(DETAIL_Q_FULL, owner=owner, name=name, n=n)
-        except SystemExit as e:
+            d = fetch(query_full, owner=owner, name=name, n=n)
+        except (SystemExit, RuntimeError) as e:
             if "workflowRun" not in str(e) and "not accessible" not in str(e).lower():
                 raise
             log(f"::notice::check suite identity not readable ({e}); cancelled checks are never superseded")
             full_checks[0] = False
     if d is None:
-        d = graphql(DETAIL_Q_BASIC, owner=owner, name=name, n=n)
+        d = fetch(query_basic, owner=owner, name=name, n=n)
     pr = (d.get("repository") or {}).get("pullRequest")
-    more_contexts(owner, name, pr)
+    more_contexts(owner, name, pr, fetch=fetch)
     reviews = (pr or {}).get("reviews") or {}
     page = reviews.get("pageInfo") or {}
     cursors = set()
@@ -262,15 +263,16 @@ def detail(owner, name, n):
         if not cursor or cursor in cursors:
             raise SystemExit("GraphQL: incomplete review pagination")
         cursors.add(cursor)
-        older = graphql(REVIEWS_Q, owner=owner, name=name, n=n, before=cursor)
+        older = fetch(REVIEWS_Q, owner=owner, name=name, n=n, before=cursor)
         older = older["repository"]["pullRequest"]["reviews"]
         reviews["nodes"] = older["nodes"] + reviews["nodes"]
         page = older["pageInfo"]
     return d
 
 
-def more_contexts(owner, name, pr):
+def more_contexts(owner, name, pr, *, fetch=None):
     """Read every check context of the head, not only the first 100."""
+    fetch = fetch or graphql
     commit = (((pr or {}).get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}
     roll = commit.get("statusCheckRollup") or {}
     ctx = roll.get("contexts") or {}
@@ -289,7 +291,7 @@ def more_contexts(owner, name, pr):
         if not commit.get("oid") or not page.get("endCursor"):
             ctx["truncated"] = True  # cannot continue: never read the prefix as the whole list
             return
-        nxt = graphql(q, owner=owner, name=name, oid=commit["oid"], after=page["endCursor"])
+        nxt = fetch(q, owner=owner, name=name, oid=commit["oid"], after=page["endCursor"])
         c = ((((nxt.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts"))
         if (not isinstance(c, dict) or not isinstance(c.get("nodes"), list) or not isinstance(c.get("pageInfo"), dict)
                 or not isinstance(c["pageInfo"].get("hasNextPage"), bool)):
@@ -795,19 +797,19 @@ def review_state(pr, head):
     decision = pr.get("reviewDecision")
     trusted = [w for w, r in approvals if r["authorAssociation"] in TRUSTED or w in TRUSTED_BOTS]
     # Agents that share the author's account post their verdict as a review
-    # or comment (policy/pr-review.md). Only members' verdicts count, only a
-    # line with one verdict (not the template's list), latest one wins.
+    # or comment (policy/pr-review.md). Members and the review App count.
+    # Use one verdict per line and take the latest at this head.
     # The author's own account never approves its PR (merge-policy.md 4),
     # so its MERGE verdicts are ignored; its FINISH, HOLD and CLOSE verdicts
     # (an agent sharing the account reporting blockers) still count.
     cands = [(r.get("submittedAt") or "", r.get("authorAssociation"), r["body"] or "", r["url"], (r.get("commit") or {}).get("oid", ""),
-              (r.get("author") or {}).get("login") == author) for r in pr["reviews"]["nodes"]]
+              (r.get("author") or {}).get("login") == author, (r.get("author") or {}).get("login")) for r in pr["reviews"]["nodes"]]
     cands += [(c.get("createdAt") or "", c.get("authorAssociation"), c["body"] or "", c["url"], "",
-               (c.get("author") or {}).get("login") == author)
+               (c.get("author") or {}).get("login") == author, (c.get("author") or {}).get("login"))
               for c in pr["comments"]["nodes"] if MARKER not in (c["body"] or "")]
     agent = None
-    for when, assoc, body, url, oid, own in sorted(cands, key=lambda c: c[0]):
-        if assoc not in TRUSTED:
+    for when, assoc, body, url, oid, own, login in sorted(cands, key=lambda c: c[0]):
+        if assoc not in TRUSTED and login not in TRUSTED_BOTS:
             continue
         text = strip_comments(body)
         for m in VERDICT_RE.finditer(text):
