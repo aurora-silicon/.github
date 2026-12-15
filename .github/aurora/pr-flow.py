@@ -40,6 +40,7 @@ never printed or stored.
   --pr R#N    evaluate one pull request and print its state (implies --dry-run)
 """
 import argparse
+import ast
 import datetime as dt
 import fcntl
 import importlib.util
@@ -599,10 +600,12 @@ def approved_at_head(ev):
 # when no run exists at the head does an approved PR get the kunit-full label (12-01 merge bar).
 KUNIT_REPO = "linux"
 KUNIT_WF = ".github/workflows/apple-build-kunit.yml"
+KUNIT_SCRIPT = "scripts/ci/apple-kunit.py"
 KUNIT_SUITES = ["ane-boot", "ane-pm", "dcp-fabric", "dcp-topology", "asahi", "spi-hid-apple", "avd", "ave", "isp",
                 "jpeg", "prores", "scaler", "macsmc", "clpc", "apple-spmi-nvmem", "trusted-keys"]
 _kunit = {}  # (n, head) -> (True | False | None, why), this run only
 _kunit_paths = {}  # base branch -> [compiled globs]
+_kunit_suite_cache = {}  # base branch -> [suite names]
 
 
 def _glob_re(g):
@@ -649,13 +652,56 @@ def _kunit_globs(base):
     return _kunit_paths[base]
 
 
+def _parse_kunit_suites(text):
+    """Extract suite names from scripts/ci/apple-kunit.py's SUITES table without executing it."""
+    tree = ast.parse(text)
+    for node in tree.body:
+        if (isinstance(node, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "SUITES" for t in node.targets)
+                and isinstance(node.value, (ast.List, ast.Tuple))):
+            out = []
+            for elt in node.value.elts:
+                if (isinstance(elt, (ast.Tuple, ast.List)) and elt.elts
+                        and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str)):
+                    out.append(elt.elts[0].value)
+                else:
+                    raise ValueError("unrecognized SUITES entry in apple-kunit.py")
+            if out:
+                return out
+    raise ValueError("no SUITES table in apple-kunit.py")
+
+
+def _kunit_suites(base):
+    """The KUnit suite list on the PR's base branch (from scripts/ci/apple-kunit.py; fallback to KUNIT_SUITES on 404)."""
+    if base not in _kunit_suite_cache:
+        try:
+            r = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/contents/{KUNIT_SCRIPT}?ref={urllib.parse.quote(base, safe='')}")
+        except RuntimeError as e:
+            if "HTTP 404" in str(e):
+                _kunit_suite_cache[base] = list(KUNIT_SUITES)
+                return _kunit_suite_cache[base]
+            raise
+        text = base64.b64decode(r["content"]).decode()
+        _kunit_suite_cache[base] = _parse_kunit_suites(text)
+    return _kunit_suite_cache[base]
+
+
 def full_attempt_verdict(runs, jobs_of, suites):
     """runs: workflow runs of apple-build-kunit.yml for one head (id, created_at, run_attempt, status, conclusion).
     jobs_of(run) -> that run's latest-attempt jobs (name, status, conclusion).
-    Newest first: a run that ran every suite (all 'KUnit <suite>' jobs present, not skipped) decides. A run is
-    passed over only when it is positively narrow: completed (success or failure, not cancelled), its 'KUnit plan'
-    job succeeded, and every KUnit job it has finished. Skipped event twins are ignored. Any other run (queued,
-    running, cancelled, or of unknown scope) blocks: an older pass never stands behind it. Returns (True|False, why)."""
+    Newest first:
+    - Skipped event twins are ignored.
+    - Incomplete, queued, running or cancelled newer runs block (an older pass never stands behind them).
+    - Every non-skipped 'KUnit <suite...>' job (excluding 'KUnit plan') is parsed as space-separated suite names
+      (covering both single-suite --full jobs and packed planned jobs). Any unknown suite fails closed.
+    - A run that ran every suite in `suites` decides when green with a successful workflow conclusion and no newer
+      failure.
+    - Otherwise a completed planned run ('KUnit plan' succeeded, every KUnit job finished) proves the gate when it
+      ran at least one suite, every selected suite passed, the workflow concluded success, and no newer run failed
+      (12-01 merge bar: build + touched-area KUnit suites). A newer failed planned run (suite failure or another job
+      such as apple-build failing) records a failure and blocks older passes.
+    Returns (True|False, why)."""
+    suite_set = set(suites)
     newer_fail = []
     for run in sorted(runs, key=lambda r: (r["created_at"], r.get("run_attempt", 1)), reverse=True):
         if run.get("conclusion") == "skipped":
@@ -663,9 +709,24 @@ def full_attempt_verdict(runs, jobs_of, suites):
         if run.get("status") not in (None, "completed"):
             return False, f"a newer KUnit attempt (run {run['id']}) is still {run.get('status')}"
         jobs = jobs_of(run)
-        ks = {j["name"][6:]: (j.get("conclusion") or j.get("status")) for j in jobs
-              if j["name"].startswith("KUnit ") and j["name"][6:] in suites and j.get("conclusion") != "skipped"}
-        if len(ks) == len(suites):
+        ks, unknown = {}, []
+        for j in jobs:
+            name = j.get("name", "")
+            if not name.startswith("KUnit ") or name == "KUnit plan" or j.get("conclusion") == "skipped":
+                continue
+            concl = j.get("conclusion") or j.get("status")
+            tokens = name[6:].split()
+            if not tokens:
+                unknown.append(name)
+                continue
+            for s in tokens:
+                if s not in suite_set:
+                    unknown.append(s)
+                elif s not in ks or ks[s] == "success":
+                    ks[s] = concl
+        if unknown:
+            return False, f"unknown KUnit suite(s) in run {run['id']}: " + " ".join(unknown[:6])
+        if len(ks) == len(suite_set):
             bad = [f"{s}={ks[s]}" for s in suites if ks[s] != "success"]
             if bad:
                 return False, f"newest full attempt (run {run['id']}) not green: " + " ".join(bad[:6])
@@ -674,7 +735,7 @@ def full_attempt_verdict(runs, jobs_of, suites):
             if newer_fail:
                 return False, "a newer narrow run failed: " + " ".join(newer_fail[:6])
             return True, f"full attempt run {run['id']} passed all {len(suites)} suites"
-        plan_ok = any(j["name"] == "KUnit plan" and j.get("conclusion") == "success" for j in jobs)
+        plan_ok = any(j.get("name") == "KUnit plan" and j.get("conclusion") == "success" for j in jobs)
         finished = all(c in ("success", "failure", "timed_out") for c in ks.values())
         if run.get("conclusion") in ("success", "failure") and plan_ok and finished:
             bad = [f"{s}={c}" for s, c in ks.items() if c != "success"]
@@ -682,7 +743,10 @@ def full_attempt_verdict(runs, jobs_of, suites):
             # complete planned run at the head, with every suite it selected green, proves KUnit.
             if not bad and not newer_fail and ks and run.get("conclusion") == "success":
                 return True, f"planned run {run['id']} passed its {len(ks)} selected suite(s)"
-            newer_fail += bad
+            if bad:
+                newer_fail += bad
+            elif run.get("conclusion") != "success":
+                newer_fail.append(f"run-{run['id']}={run.get('conclusion')}")
             continue  # positively narrow and red, or narrow with nothing run: its failures block
         return False, f"KUnit attempt run {run['id']} is incomplete ({run.get('conclusion')}, {len(ks)}/{len(suites)} suites)"
     if newer_fail:
@@ -691,9 +755,9 @@ def full_attempt_verdict(runs, jobs_of, suites):
 
 
 def kunit_proven(ev):
-    """(True, why): no KUnit path touched, or the newest full attempt of the KUnit workflow at the head
-    passed every suite (older passes never count); (False, why): not yet;
-    (None, why): cannot tell. Only linux; anything but True keeps the PR from being armed or merged."""
+    """(True, why): no KUnit path touched, or the newest complete planned/full KUnit workflow run at the head
+    passed its selected suites (older passes never stand behind a newer failing, cancelled or running attempt);
+    (False, why): not yet; (None, why): cannot tell. Only linux; anything but True blocks arming and merging."""
     if ev["repo"] != KUNIT_REPO:
         return True, ""
     key = (ev["n"], ev["head"])
@@ -712,6 +776,7 @@ def kunit_proven(ev):
         if not any(g.match(f) for f in files for g in globs):
             res = (True, "no KUnit path")
         else:
+            suites = _kunit_suites(ev["base"])
             runs = []
             for page in range(1, 4):
                 got = call("GET", f"/repos/{ORG}/{KUNIT_REPO}/actions/workflows/{KUNIT_WF.rsplit('/', 1)[1]}/runs"
@@ -730,10 +795,10 @@ def kunit_proven(ev):
                     if len(got) < 100:
                         return out
                 raise RuntimeError(f"300+ jobs in run {r['id']}")
-            ok, why = full_attempt_verdict(runs, jobs_of, KUNIT_SUITES)
-            res = (True, why) if ok else (False, "KUnit full matrix not proven: " + why)
-    except (RuntimeError, KeyError, ValueError) as e:
-        res = (None, f"KUnit full matrix unknown ({e})")
+            ok, why = full_attempt_verdict(runs, jobs_of, suites)
+            res = (True, why) if ok else (False, "KUnit gate not proven: " + why)
+    except (RuntimeError, KeyError, ValueError, TypeError) as e:
+        res = (None, f"KUnit gate unknown ({e})")
     _kunit[key] = res
     return res
 
