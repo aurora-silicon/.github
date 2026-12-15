@@ -22,7 +22,7 @@ cfg = {
     "reviewer_lanes": ["REVIEW6"], "lane_repos": {}, "human_caps": {}, "lane_caps": {}, "lane_lines_per_run": 5,
     "sla_hours": 4, "owners": {}, "branch_lanes": {}, "fallback_lane": "FIXUP-A", "metrics_every_h": 1,
     "queue_file": os.path.join(tmp, "QUEUE.md"), "outbox_every_h": 2, "outbox_file": os.path.join(tmp, "outbox.md"),
-    "outbox_urls_per_person": 5,
+    "outbox_urls_per_person": 5, "squash_signoff": "Test Maintainer <maint@example.org>",
 }
 json.dump(cfg, open(os.path.join(tmp, "c.json"), "w"))
 os.environ["PR_FLOW_CONFIG"] = os.path.join(tmp, "c.json")
@@ -194,14 +194,15 @@ OURS = "RyanTheTide"
 NOW_ISO = F.NOW.isoformat()
 
 
-def ev_of(repo, n, head, ready=True, mss="CLEAN", auto=False, auto_by=None, approved=True, created="2026-11-27T01:00:00Z"):
+def ev_of(repo, n, head, ready=True, mss="CLEAN", auto=False, auto_by=None, approved=True, created="2026-11-27T01:00:00Z",
+          auto_method=None):
     return {
         "v": F.EV_VERSION, "rows_why": "", "manual": "", "repo": repo, "n": n,
         "url": f"https://github.com/aurora-silicon/{repo}/pull/{n}", "title": f"t{n}", "author": "satchlj", "ours": False,
         "member": True, "private": False, "head": head, "base": "main", "base_ok": True, "branch": f"b{n}",
         "created": created, "last_push": created, "ci": "ok", "ci_msg": "", "ready": ready, "need_review": not ready,
         "blockers": [], "excluded": "", "labels": [], "mss": mss, "decision": "APPROVED" if approved else "REVIEW_REQUIRED",
-        "id": f"PR_{repo}_{n}", "auto": auto, "auto_by": auto_by, "requested": [], "teams": [], "req_at": {},
+        "id": f"PR_{repo}_{n}", "auto": auto, "auto_by": auto_by, "auto_method": auto_method, "requested": [], "teams": [], "req_at": {},
         "reviews": {"dj": {"state": "APPROVED", "at": created, "oid": head, "url": "u", "body": "Verdict: MERGE"}} if approved else {},
     }
 
@@ -223,6 +224,8 @@ def fp_of(node):
 def run_main(prs, detail_fails=False, budget=600):
     """prs: [(ev, cached_fp_matches, armed_by_flow)]. Returns the recorded writes."""
     writes = []
+    SENT.clear()
+    heads = {f"/repos/aurora-silicon/{ev['repo']}/pulls/{ev['n']}": ev["head"] for ev, _, _ in prs}
     listing, state = [], {"prs": {}}
     for ev, fresh, armed in prs:
         node = node_of(ev)
@@ -237,6 +240,7 @@ def run_main(prs, detail_fails=False, budget=600):
         q = (body or {}).get("query", "")
         if path == "/graphql" and q.lstrip().startswith("mutation"):
             writes.append(("mutation", q.split("(")[1].split("{")[1].strip() if "{" in q else q, body["variables"].get("id")))
+            SENT.append((q, body["variables"]))
             return {"data": {}}
         if path == "/graphql" and q == F.LIST_Q:
             return {"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": listing}}}
@@ -246,9 +250,16 @@ def run_main(prs, detail_fails=False, budget=600):
             raise AssertionError("unexpected detail fetch")
         if path == "/graphql":
             return {"data": {"search": {"pageInfo": {"hasNextPage": False}, "nodes": [], "issueCount": 0}}}
+        if method == "GET" and path in heads:
+            return {"title": "pr  title", "head": {"sha": heads[path]}}
+        if method == "GET" and path.split("/commits")[0] in heads and "/commits" in path:
+            h = heads[path.split("/commits")[0]]
+            return [{"sha": "e" * 40, "commit": {"message": "first\n\nbody one\n\nSigned-off-by: A <a@x>"}},
+                    {"sha": h, "commit": {"message": "second\n\nSigned-off-by: A <a@x>"}}]
         if method == "GET":
             return []
         writes.append((method, path, (body or {}).get("sha")))
+        SENT.append((path, body))
         return {}
 
     def no_token(kind):
@@ -277,6 +288,7 @@ def arms(w):
 
 
 H1, H2, H3 = "a" * 40, "b" * 40, "c" * 40
+SENT = []
 main_cases = [
     # REVIEW6 00:21 blocker 1: a direct merge beside an outstanding same-repo arm.
     ("no direct merge beside our live mesa arm",
@@ -323,6 +335,58 @@ if merges(w) or arms(w) or [x[2] for x in w if x[0] == "mutation" and x[1].start
     print(f"FAIL main: refresh error on a PR we armed: want only a disarm, got {w}")
 else:
     print("ok   main: refresh error on a PR we armed: disarmed (fail closed), nothing else")
+# Merge method: linux keeps merge commits; other repos squash with the configured human sign-off (REVIEW8 12-11).
+TRAILER = "Signed-off-by: Test Maintainer <maint@example.org>"
+w = run_main([(ev_of("speakerguardd", 60, H3), True, False)])
+mb = [b for p, b in SENT if isinstance(p, str) and p.endswith("/merge")]
+if not (mb and mb[0]["merge_method"] == "squash" and mb[0]["commit_title"] == "pr title (#60)"
+        and mb[0]["commit_message"].endswith(TRAILER) and "* first" in mb[0]["commit_message"]):
+    fail += 1
+    print(f"FAIL method: speakerguardd merge not a signed squash: {mb}")
+else:
+    print("ok   method: speakerguardd merges as squash with the sign-off trailer")
+w = run_main([(ev_of("linux", 61, H3), True, False)])
+mb = [b for p, b in SENT if isinstance(p, str) and p.endswith("/merge")]
+if not (mb and mb[0] == {"merge_method": "merge", "sha": H3}):
+    fail += 1
+    print(f"FAIL method: linux merge not a merge commit: {mb}")
+else:
+    print("ok   method: linux keeps merge commits")
+w = run_main([(ev_of("aura", 62, H1, ready=False, mss="BLOCKED", approved=False), True, False)])
+av = [v for q, v in SENT if "enablePullRequestAutoMerge" in q]
+if not (av and "mergeMethod:SQUASH" in SENT[-1][0] and av[0]["b"].endswith(TRAILER) and av[0]["t"] == "pr title (#62)"):
+    fail += 1
+    print(f"FAIL method: aura arm not a signed squash: {SENT}")
+else:
+    print("ok   method: aura arms SQUASH with the sign-off in the commit body")
+w = run_main([(ev_of("linux", 63, H1, ready=False, mss="BLOCKED", approved=False), True, False)])
+if not [q for q, v in SENT if "mergeMethod:MERGE" in str(q)]:
+    fail += 1
+    print(f"FAIL method: linux arm not MERGE: {SENT}")
+else:
+    print("ok   method: linux arms MERGE")
+w = run_main([(ev_of("mesa", 64, H1, ready=False, mss="BLOCKED", auto=True, auto_by=OURS, approved=False,
+                     auto_method="MERGE"), True, True)])
+if [x[2] for x in w if x[0] == "mutation" and x[1].startswith("disablePullRequestAutoMerge")] != ["PR_mesa_64"] or arms(w):
+    fail += 1
+    print(f"FAIL method: our MERGE arm on mesa not disarmed: {w}")
+else:
+    print("ok   method: our MERGE arm on mesa is disarmed (re-armed as squash next run)")
+w = run_main([(ev_of("mesa", 65, H1, ready=False, mss="BLOCKED", auto=True, auto_by=OURS, approved=False,
+                     auto_method="SQUASH"), True, True)])
+if [x for x in w if x[0] == "mutation"]:
+    fail += 1
+    print(f"FAIL method: correct SQUASH arm touched: {w}")
+else:
+    print("ok   method: a correct SQUASH arm is left alone")
+saved = F.CFG.pop("squash_signoff")
+w = run_main([(ev_of("speakerguardd", 66, H3), True, False)])
+F.CFG["squash_signoff"] = saved
+if merges(w):
+    fail += 1
+    print(f"FAIL method: merged without a sign-off identity: {w}")
+else:
+    print("ok   method: no sign-off identity configured: nothing lands (fail closed)")
 w = run_main([(ev_of("speakerguardd", 54, H3), False, False)], detail_fails=True)
 if "speakerguardd#54" not in open(cfg["queue_file"]).read():
     fail += 1

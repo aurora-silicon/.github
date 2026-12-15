@@ -69,7 +69,7 @@ R = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(R)
 
 EXTRA = """id headRefName isCrossRepository authorAssociation mergeStateStatus
-      autoMergeRequest{enabledAt enabledBy{login}}
+      autoMergeRequest{enabledAt mergeMethod enabledBy{login}}
       repository{name isPrivate defaultBranchRef{name}}
       reviewRequests(first:20){nodes{requestedReviewer{__typename ... on User{login} ... on Team{slug} ... on Bot{login}}}}
       timelineItems(last:60,itemTypes:[REVIEW_REQUESTED_EVENT,HEAD_REF_FORCE_PUSHED_EVENT,PULL_REQUEST_COMMIT]){nodes{__typename
@@ -345,6 +345,7 @@ def evaluate(pr):
         "decision": pr["reviewDecision"], "id": pr["id"],
         "auto": bool(pr.get("autoMergeRequest")),
         "auto_by": ((pr.get("autoMergeRequest") or {}).get("enabledBy") or {}).get("login"),
+        "auto_method": (pr.get("autoMergeRequest") or {}).get("mergeMethod"),
         "requested": reviewer_logins(pr),
         "teams": [((n.get("requestedReviewer") or {}).get("slug")) for n in pr["reviewRequests"]["nodes"] if (n.get("requestedReviewer") or {}).get("slug")],
         "req_at": {((n.get("requestedReviewer") or {}).get("login") or ""): n["createdAt"] for n in pr["timelineItems"]["nodes"]
@@ -468,7 +469,7 @@ def oneline(text, n=280):
 
 # ---------------------------------------------------------------- actions
 
-EV_VERSION = 4  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
+EV_VERSION = 6  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
 HOLDS = {}  # PR key -> lane line that holds it (filled per run by lane_holds)
 EXPLICIT_HOLD_RE = re.compile(r"\bHOLD\b|do ?n[o']t merge|do-not-merge|rows? owed", re.I)
 HOLD_RE = re.compile(r"\bFAIL(ED|S|URES?)?\b|\bregress(ion|ed|es)\b|\breverted?\b", re.I)
@@ -610,6 +611,35 @@ def do_merge_actions(ev, st, merged_log):
     return sum(counts.values()) != before
 
 
+def merge_method(repo):
+    """linux keeps merge commits; every other repo lands as a squash that carries the human sign-off."""
+    return "merge" if repo in CFG.get("merge_commit_repos", ["linux"]) else "squash"
+
+
+def squash_message(ev):
+    """(headline, body) for a signed-off squash of ev at its head, or None (fail closed: no sign-off
+    identity configured, or the PR moved on since it was evaluated)."""
+    signoff = CFG.get("squash_signoff")
+    if not signoff:
+        log(f"no squash_signoff in config: {ev['repo']}#{ev['n']} not landed")
+        return None
+    base = f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}"
+    pr = call("GET", base)
+    commits = call("GET", base + "/commits?per_page=100")
+    if pr.get("head", {}).get("sha") != ev["head"] or not commits or commits[-1].get("sha") != ev["head"]:
+        log(f"squash message: {ev['repo']}#{ev['n']} head moved or commit list incomplete; not landed")
+        return None
+    msgs = [c["commit"]["message"].strip() for c in commits]
+    if len(msgs) == 1:
+        body = msgs[0].partition("\n")[2].strip()
+    else:
+        body = "\n\n".join("* " + m for m in msgs)
+    trailer = "Signed-off-by: " + signoff
+    if not body.rstrip().endswith(trailer):
+        body = (body.rstrip() + "\n\n" if body.strip() else "") + trailer
+    return " ".join(pr["title"].split()) + f" (#{ev['n']})", body
+
+
 def _merge_actions(ev, st, merged_log):
     key = f"{ev['repo']}#{ev['n']}"
     armed = st.get("armed")
@@ -618,8 +648,13 @@ def _merge_actions(ev, st, merged_log):
     keep = dict(ev, blockers=[b for b in ev["blockers"] if b != "mergeable?"])
     if ev["auto"] and not armed and ev.get("auto_by") in CFG["our_accounts"] and not can_arm(keep):
         armed = {"head": ev["head"]}  # armed by our account outside pr-flow's state: the binding gate still applies
-    if ev["auto"] and armed and (armed["head"] != ev["head"] or not can_arm(keep)):
+    wrong_method = (ev["auto"] and ev.get("auto_by") in CFG["our_accounts"] and ev.get("auto_method")
+                    and ev["auto_method"] != merge_method(ev["repo"]).upper())
+    if wrong_method and not armed:
+        armed = {"head": ev["head"]}
+    if ev["auto"] and armed and (armed["head"] != ev["head"] or not can_arm(keep) or wrong_method):
         why = ("head moved" if armed["head"] != ev["head"] else
+               f"armed {ev['auto_method']}, this repo lands by {merge_method(ev['repo'])}" if wrong_method else
                ",".join(ev["blockers"] + ([ev["rows_why"]] if ev.get("rows_why") else [])) or
                ("lane hold: " + HOLDS[key] if key in HOLDS else ev["ci"]))
         if write("disarm", f"{key} ({why})", lambda: gql(
@@ -640,9 +675,14 @@ def _merge_actions(ev, st, merged_log):
     if ev["ready"] and ev["mss"] in ("CLEAN", "HAS_HOOKS") and ev["decision"] in ("APPROVED", None) and approved_at_head(ev):
         if armed_others:
             return
+        body = {"merge_method": merge_method(ev["repo"]), "sha": ev["head"]}
+        if body["merge_method"] == "squash":
+            msg = squash_message(ev)
+            if not msg:
+                return
+            body["commit_title"], body["commit_message"] = msg
         repo_actions[ev["repo"]] = repo_actions.get(ev["repo"], 0) + 1
-        r = write("merge", key, lambda: call("PUT", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/merge",
-                                              {"merge_method": "merge", "sha": ev["head"]}, kind="write"))
+        r = write("merge", key, lambda: call("PUT", f"/repos/{ORG}/{ev['repo']}/pulls/{ev['n']}/merge", body, kind="write"))
         if r == "ok":
             merged_log.append((key, ev["url"], "merged by pr-flow", ev["head"]))
             st["merged_by_flow"] = NOW.isoformat()
@@ -652,9 +692,18 @@ def _merge_actions(ev, st, merged_log):
     if not ev["auto"] and ev["mss"] == "BLOCKED":
         # Only BLOCKED (by the review rule) PRs are armed: a CLEAN PR that is
         # not ready would merge at once without the review it still needs.
-        r = write("arm", key, lambda: gql(
-            "mutation($id:ID!,$h:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:MERGE,expectedHeadOid:$h}){clientMutationId}}",
-            kind="write", id=ev["id"], h=ev["head"]))
+        if merge_method(ev["repo"]) == "squash":
+            msg = squash_message(ev)
+            if not msg:
+                return
+            r = write("arm", key, lambda: gql(
+                "mutation($id:ID!,$h:GitObjectID!,$t:String!,$b:String!){enablePullRequestAutoMerge(input:{pullRequestId:$id,"
+                "mergeMethod:SQUASH,expectedHeadOid:$h,commitHeadline:$t,commitBody:$b}){clientMutationId}}",
+                kind="write", id=ev["id"], h=ev["head"], t=msg[0], b=msg[1]))
+        else:
+            r = write("arm", key, lambda: gql(
+                "mutation($id:ID!,$h:GitObjectID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:MERGE,expectedHeadOid:$h}){clientMutationId}}",
+                kind="write", id=ev["id"], h=ev["head"]))
         if r in ("ok", "dry"):
             st["armed"] = {"head": ev["head"], "at": NOW.isoformat()}
             LIVE_ARMS.setdefault(ev["repo"], set()).add(key)
