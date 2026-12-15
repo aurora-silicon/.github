@@ -27,7 +27,11 @@ permissions: {}
 jobs:
   hwfact-lint:
     if: github.event.pull_request.user.type != 'Bot'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ github.repository_owner == 'aurora-silicon' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) &&
+          'namespace-profile-default' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
