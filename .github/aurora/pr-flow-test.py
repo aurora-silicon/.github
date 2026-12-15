@@ -220,6 +220,9 @@ def fp_of(node):
     return "|".join(str(x) for x in (node["headRefOid"], node["updatedAt"], roll, node["mergeable"], node["reviewDecision"], []))
 
 
+kunit_proven_real = F.kunit_proven
+
+
 def run_main(prs, detail_fails=False, budget=600):
     """prs: [(ev, cached_fp_matches, armed_by_flow)]. Returns the recorded writes."""
     writes = []
@@ -255,6 +258,8 @@ def run_main(prs, detail_fails=False, budget=600):
         raise AssertionError("test tried to reach GitHub")
 
     F.call, F.token = fake_call, no_token
+    # These cases test arm/merge sequencing; the linux KUnit gate has its own cases.
+    F.kunit_proven = lambda ev: (True, "fixture: KUnit proven")
     for g in ("counts", "ARMED_PER_REPO", "repo_actions", "LIVE_ARMS"):
         if isinstance(getattr(F, g, None), dict):
             getattr(F, g).clear()
@@ -265,6 +270,7 @@ def run_main(prs, detail_fails=False, budget=600):
         F.main()
     finally:
         sys.argv = argv
+        F.kunit_proven = kunit_proven_real
     return writes
 
 
@@ -329,6 +335,69 @@ if "speakerguardd#54" not in open(cfg["queue_file"]).read():
     print("FAIL main: stale evaluation dropped from the queue")
 else:
     print("ok   main: stale evaluation still listed in the queue")
+
+
+# ---------------------------------------------------------------- KUnit planned & full gate
+SUITES4 = ["dcp-fabric", "dcp-topology", "dcp-display", "asahi"]
+
+
+def krun(rid, t, concl="success", status="completed"):
+    return {"id": rid, "created_at": t, "run_attempt": 1, "status": status, "conclusion": concl}
+
+
+def kjob(name, concl="success", status="completed"):
+    return {"name": name, "status": status, "conclusion": concl}
+
+
+kunit_cases = [
+    ("single-suite planned green", [krun(1, "2026-12-15T01:00:00Z")],
+     {1: [kjob("KUnit plan"), kjob("KUnit asahi")]}, True),
+    ("packed multi-suite planned green", [krun(2, "2026-12-15T01:00:00Z")],
+     {2: [kjob("KUnit plan"), kjob("KUnit dcp-fabric dcp-topology dcp-display")]}, True),
+    ("packed multi-suite planned failure blocks older pass",
+     [krun(3, "2026-12-15T01:00:00Z"), krun(4, "2026-12-15T02:00:00Z", "failure")],
+     {3: [kjob("KUnit plan"), kjob("KUnit asahi")],
+      4: [kjob("KUnit plan"), kjob("KUnit dcp-fabric dcp-topology", "failure")]}, False),
+    ("newer failed run (e.g. apple-build) with green KUnit suites blocks older pass",
+     [krun(5, "2026-12-15T01:00:00Z"), krun(6, "2026-12-15T02:00:00Z", "failure")],
+     {5: [kjob("KUnit plan"), kjob("KUnit asahi")],
+      6: [kjob("KUnit plan"), kjob("apple-build", "failure"), kjob("KUnit asahi")]}, False),
+    ("unknown suite fails closed", [krun(7, "2026-12-15T01:00:00Z")],
+     {7: [kjob("KUnit plan"), kjob("KUnit brand-new-suite")]}, False),
+    ("full run all suites green", [krun(8, "2026-12-15T01:00:00Z")],
+     {8: [kjob("KUnit plan")] + [kjob(f"KUnit {s}") for s in SUITES4]}, True),
+    ("full run cancelled with green suites blocks", [krun(9, "2026-12-15T01:00:00Z", "cancelled")],
+     {9: [kjob("KUnit plan")] + [kjob(f"KUnit {s}") for s in SUITES4]}, False),
+    ("newer queued run blocks older pass",
+     [krun(10, "2026-12-15T01:00:00Z"), krun(11, "2026-12-15T02:00:00Z", None, "queued")],
+     {10: [kjob("KUnit plan"), kjob("KUnit asahi")], 11: []}, False),
+    ("empty planned run over older full green passes",
+     [krun(12, "2026-12-15T01:00:00Z"), krun(13, "2026-12-15T02:00:00Z")],
+     {12: [kjob("KUnit plan")] + [kjob(f"KUnit {s}") for s in SUITES4],
+      13: [kjob("KUnit plan")]}, True),
+    ("empty planned run alone reports no attempt", [krun(14, "2026-12-15T01:00:00Z")],
+     {14: [kjob("KUnit plan")]}, False),
+]
+for name, runs, jmap, want in kunit_cases:
+    ok, why = F.full_attempt_verdict(runs, lambda r, _m=jmap: _m[r["id"]], SUITES4)
+    if ok != want:
+        fail += 1
+        print(f"FAIL kunit: {name}: got {ok} ({why}), want {want}")
+    else:
+        print(f"ok   kunit: {name} ({why})")
+
+got_suites = F._parse_kunit_suites("SUITES = [('ane-boot', 'a', False, [], []), ('apple-atc', 'b', False, [], [])]\n")
+if got_suites != ["ane-boot", "apple-atc"]:
+    fail += 1
+    print(f"FAIL kunit: _parse_kunit_suites got {got_suites}")
+else:
+    print("ok   kunit: _parse_kunit_suites parses SUITES table")
+try:
+    F._parse_kunit_suites("SUITES = [123]\n")
+    fail += 1
+    print("FAIL kunit: malformed SUITES entry did not raise")
+except ValueError:
+    print("ok   kunit: malformed SUITES entry fails closed")
 
 print(f"{'FAIL' if fail else 'PASS'}: {fail} failing")
 sys.exit(1 if fail else 0)
