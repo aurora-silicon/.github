@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1"
-LOGIC = "2"  # bump when evaluation changes: the next sweep re-reads every PR
+LOGIC = "3"  # bump when evaluation changes: the next sweep re-reads every PR
 MARKER = "<!-- aurora-pr-readiness"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -79,7 +79,12 @@ GENS = {  # chip -> generation label
     "neo": "T8140",
 }
 CHIP_GEN = {c: g for g, cs in GENS.items() for c in cs.split()}
-MAC_RE = re.compile(r"(?<![\w/.-])(J\d{3}[a-z]{0,2}|T[68]\d{3}|M[1-5](?: (?:Pro|Max|Ultra|Air|mini))?|Neo|MacBook(?: \w+)?|Mac ?mini|iMac|Mac Studio)(?![\w/.-])", re.I)
+MAC_RE = re.compile(r"(?<![\w/.-])([JK]\d{3}[a-z]{0,2}|T[68]\d{3}|M[1-5](?: (?:Pro|Max|Ultra|Air|mini))?|Neo|MacBook(?: \w+)?|Mac ?mini|iMac|Mac Studio)(?![\w/.-])", re.I)
+NO_RUNTIME_RE = re.compile(
+    r"\bno\s+runtime\s+(?:change|effect)\b"
+    r"(?!\s+(?:(?:was|is|has\s+been|yet|currently)\s+)*(?:verified|tested|proven|checked|run|observed)\b)",
+    re.I,
+)
 ZERO_FAILURE_RE = re.compile(
     r"(?:\b(?:0|zero|no)\s+fail(?:s|ed|ures?)?\b"
     r"|\bfail(?:s|ed|ures?)?\s*[=:]?\s*0\b)",
@@ -741,7 +746,7 @@ def body_row_lines(body):
 
 
 def find_row(pr, sec, head):
-    if re.search(r"no runtime (change|effect)", sec.get("tested", ""), re.I):
+    if NO_RUNTIME_RE.search(sec.get("tested", "")):
         return "ok", "not needed: no runtime change"
     sources = [("the PR body", list(body_row_lines(pr["body"] or "")))]
     for c in reversed(pr["comments"]["nodes"]):
