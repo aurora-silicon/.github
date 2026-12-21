@@ -64,7 +64,8 @@ BOT_LOGINS = {x for x in os.environ.get("BOT_LOGINS", "github-actions,github-act
 TRUSTED = {"OWNER", "MEMBER"}
 TRUSTED_BOTS = {x for x in os.environ.get("TRUSTED_BOTS", "aurora-silicon-review,aurora-silicon-review[bot]").split(",") if x}
 HWOK_LABEL = "hw-row-ok"
-IGNORE_CHECKS = re.compile(r"pr-readiness|readiness", re.I)
+# This bot's own check, and advisory statuses that people weigh themselves.
+IGNORE_CHECKS = re.compile(r"pr-readiness|readiness|^perf-gate$", re.I)
 # Checks whose verdict is about the PR text (title/body), not the code. A body
 # edit starts a new run at the same head, so only the newest run of the job
 # describes the current text: an older failed run is superseded by it.

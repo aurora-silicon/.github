@@ -123,6 +123,10 @@ def CR(n, c, t="2026-01-01T00:00:00Z", wf=".github/workflows/a.yml", app=15368, 
     return {"__typename": "CheckRun", "name": n, "status": s, "conclusion": c, "detailsUrl": "d", "startedAt": t,
             "checkSuite": {"app": {"databaseId": app}, "workflowRun": {"workflow": {"resourcePath": wf}} if wf else None}}
 C = lambda *cs: m.ci_state(pr([], checks=list(cs)))[0]
+PERF = lambda state: {"__typename": "StatusContext", "context": "perf-gate", "state": state, "targetUrl": None}
+check("advisory perf-gate failure does not block", C(CR("build", "SUCCESS"), PERF("FAILURE")), "ok")
+check("advisory perf-gate success is not CI", C(PERF("SUCCESS")), C())
+check("other failed statuses still block", C(CR("build", "SUCCESS"), dict(PERF("FAILURE"), context="perf-gate-build")), "failing")
 check("cancelled then newer success = ok", C(CR("pr-text", "CANCELLED", "T1"), CR("pr-text", "SUCCESS", "T2")), "ok")
 check("success then newer cancel = failing", C(CR("b", "SUCCESS", "T1"), CR("b", "CANCELLED", "T2")), "failing")
 check("same name other workflow = failing", C(CR("build", "CANCELLED", "T1", wf="x.yml"), CR("build", "SUCCESS", "T2", wf="y.yml")), "failing")
