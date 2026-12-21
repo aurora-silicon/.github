@@ -875,6 +875,11 @@ def evaluate(pr, rules, prev_hwok):
         hwok_head = ""
     conflict = pr["mergeable"] == "CONFLICTING"
     unknown = pr["mergeable"] == "UNKNOWN"
+    # GitHub answers `files: null` when it cannot compute the diff. That is
+    # not an empty PR: keep the areas it had and read it again next sweep.
+    files_known = (pr.get("files") or {}).get("nodes") is not None
+    if not files_known:
+        UNSURE.add(pr["number"])
     held = bool(labels & HOLD_LABELS)
 
     want = set()
@@ -891,14 +896,16 @@ def evaluate(pr, rules, prev_hwok):
     if missing:
         want.add("needs-template")
     ready = (ci in ("ok", "none") and rv == "ok" and row == "ok" and ch == "ok"
-             and not conflict and not unknown and not held and (not missing or not new_pr))
+             and not conflict and not unknown and files_known and not held and (not missing or not new_pr))
     if ready:
         want.add("ready-to-merge")
     if door:
         want.add("door:" + door)
     want |= blast_labels(blast)
-    files = [f["path"] for f in pr["files"]["nodes"]]
-    want |= areas_for(files, rules)
+    if files_known:
+        want |= areas_for([f["path"] for f in pr["files"]["nodes"]], rules)
+    else:
+        want |= {l for l in labels if l.startswith("area:")}
 
     def mark(ok):
         return "ok" if ok else "**no**"
@@ -921,8 +928,10 @@ def evaluate(pr, rules, prev_hwok):
         lines.append(f"| PR text | ok | Risk: {door} · {blast} |")
     if held:
         lines.append("| Hold | **no** | labelled `" + "`, `".join(sorted(labels & HOLD_LABELS)) + "` by a maintainer |")
+    if not files_known:
+        lines.append("| Changed files | not known yet | GitHub returned no file list for this PR (checked again on the next run) |")
     extra = sorted(l for l in want if l.startswith("area:"))
-    lines += ["", "Areas: " + (", ".join(f"`{a}`" for a in extra) if extra else "none matched in CODEOWNERS")]
+    lines += ["", "Areas: " + (", ".join(f"`{a}`" for a in extra) if extra else "none matched in CODEOWNERS" if files_known else "not known yet")]
     if ready:
         lines.append(f"Merge: `gh pr merge {pr['number']} --merge` (Owners and Core through the bypass: add `--admin`).")
     lines += ["", f"<sub>Updated by [pr-readiness](https://github.com/aurora-silicon/.github/blob/main/.github/workflows/pr-readiness.yml) on pushes, edits, reviews and comments, and on a schedule. Rules: [merge policy]({POLICY}/policy/merge-policy.md) · [labels](https://github.com/aurora-silicon/.github/blob/main/docs/pr-readiness.md).</sub>"]
