@@ -329,4 +329,28 @@ run_main(P3, sf, tree_fail=False); run_main(P3, sf, tree_fail=False)
 P3["baseRefOid"] = TIP2
 check("PR without a carried row not re-read on a base move", run_main(P3, sf, tree_fail=False), 0)
 os.unlink(sf)
+# GitHub answers `files: null` when it cannot compute a diff (linux#7257): unknown, not a crash and not an empty PR
+RULES = [("/f.c", "gpu")]
+def ev_files(files, labels=()):
+    reset(); TREES[H] = {"f.c": "1"}
+    p = pr(["f.c"], body="Tested: " + f"J616s tested at {H[:8]}: boots, 0 failed units" + "\nRisk: two-way, M2",
+           checks=[CR("build", "SUCCESS")])
+    p.update(headRefOid=H, createdAt="2026-01-01T00:00:00Z", mergeable="MERGEABLE", title="t", author={"login": "u"}, files=files,
+             labels={"nodes": [{"name": l} for l in labels]}, latestOpinionatedReviews={"nodes": []}, reviewDecision="APPROVED",
+             reviews={"nodes": []})
+    p["latestOpinionatedReviews"]["nodes"] = [{"state": "APPROVED", "author": {"login": "r"}, "authorAssociation": "MEMBER",
+                                               "submittedAt": "2026-01-02T00:00:00Z", "url": "u", "commit": {"oid": H}}]
+    want, _, body, _, _ = m.evaluate(p, RULES, "")
+    return "ready-to-merge" in want, sorted(l for l in want if l.startswith("area:")), 1 in m.UNSURE, "no file list" in body
+check("known files: ready, area set", ev_files({"totalCount": 1, "nodes": [{"path": "f.c", "changeType": "MODIFIED"}]}), (True, ["area:gpu"], False, False))
+check("null file list: not ready, areas kept, read again", ev_files(None, ["area:gpu"]), (False, ["area:gpu"], True, True))
+check("null file nodes: same", ev_files({"totalCount": 0, "nodes": None}), (False, [], True, True))
+check("empty file list is known", ev_files({"totalCount": 0, "nodes": []}), (True, [], False, False))
+P4 = dict(P); P4["_labels"] = []; P4["files"] = None
+sf = tempfile.mktemp()
+nulls = [run_main(P4, sf, tree_fail=False) for _ in range(3)]
+P4["files"] = P["files"]
+run_main(P4, sf, tree_fail=False); run_main(P4, sf, tree_fail=False)
+check("null file list re-read every sweep until known", (nulls, run_main(P4, sf, tree_fail=False)), ([1, 1, 1], 0))
+os.unlink(sf)
 sys.exit(1 if fails else 0)
