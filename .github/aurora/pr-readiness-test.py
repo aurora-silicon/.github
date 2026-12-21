@@ -168,7 +168,16 @@ for label, value in (
 ):
     check("row rejects " + label, m.is_row(value, H), False)
 check("row accepts measured pass", m.is_row(f"J615 {H[:8]} smoke passed, 0 failed units.", H), True)
+check("row accepts K-series board", m.is_row(f"K114s {H[:8]} booted clean, 0 failed units.", H), True)
+check("row accepts K116s board", m.is_row(f"K116s {H[:8]} passed 10/10 cycles.", H), True)
 check("row accepts nonzero ratio", m.is_row(f"J615 {H[:8]}: passed 10/10 deep-sleep cycles.", H), True)
+R_sec = lambda p: m.find_row(p, m.structure(p["body"])[0], H)[0]
+check("no runtime change exempts docs/host PR",
+      R_sec(pr([], body="**Tested:** No runtime change: host tests 12/12 passed.")), "ok")
+check("no runtime change verified on hardware is not an exemption",
+      R_sec(pr([], body=f"**Tested:** Host tests passed at {H[:8]}; no runtime change verified on hardware yet.")), "missing")
+check("no runtime effect tested yet is not an exemption",
+      R_sec(pr([], body="**Tested:** No runtime effect has been tested on J714s.")), "missing")
 check("Not yet field cannot supply a row",
       R(pr([], body=f"**Not yet:** J615 {H[:8]} smoke passed.")), "missing")
 check("carried row rejects caption", R(pr(["f.c"], body=f"J615 {X[:8]} smoke.")), "missing")
