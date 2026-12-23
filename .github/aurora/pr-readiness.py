@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1"
-LOGIC = "3"  # bump when evaluation changes: the next sweep re-reads every PR
+LOGIC = "4"  # bump when evaluation changes: the next sweep re-reads every PR
 MARKER = "<!-- aurora-pr-readiness"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -216,7 +216,7 @@ query($owner:String!,$name:String!,$n:Int!){
       latestOpinionatedReviews(first:30){nodes{state author{login} authorAssociation submittedAt url commit{oid}}}
       reviews(last:30){pageInfo{hasPreviousPage startCursor} nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}
       comments(last:100){totalCount nodes{databaseId body url author{login} authorAssociation createdAt}}
-      commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){
+      commits(last:1){nodes{commit{oid committedDate SUITES statusCheckRollup{state contexts(first:100){
         pageInfo{hasNextPage endCursor} nodes{CTX_NODES}}}}}}}}}
 """
 # The rest of a head's check contexts, 100 at a time (heads with re-runs and twin events pass 100).
@@ -230,9 +230,10 @@ CTX_NODES = """
         ... on CheckRun{name status conclusion detailsUrl databaseId startedAt CHECK_SUITE}
         ... on StatusContext{context state targetUrl}"""
 CHECK_SUITE = "checkSuite{app{databaseId} workflowRun{workflow{resourcePath}}}"
+SUITES = "checkSuites(first:100){pageInfo{hasNextPage} nodes{conclusion workflowRun{workflow{name resourcePath}}}}"
 MAX_CONTEXT_PAGES = 10  # 1000 contexts; beyond that the CI row is "pending" (never read as passed)
-DETAIL_Q_FULL = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
-DETAIL_Q_BASIC = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
+DETAIL_Q_FULL = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE).replace("SUITES", SUITES)
+DETAIL_Q_BASIC = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "").replace(" SUITES", "")
 MORE_Q_FULL = MORE_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
 MORE_Q_BASIC = MORE_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
 full_checks = [True]  # False once the token cannot read workflow runs
@@ -495,6 +496,19 @@ def ci_state(pr):
                 return True
         return False
 
+    # A fork's run that waits for a maintainer's approval has a check suite
+    # but no check, so the contexts do not show it. It is outstanding CI
+    # unless its workflow is already pending or passed at this head: an edit
+    # starts another run there, and that one may never be approved.
+    suites = ((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("checkSuites") or {}
+    if (suites.get("pageInfo") or {}).get("hasNextPage"):
+        pending.append("more than 100 check suites at this head (not all read)")
+    started = {wf for _, wf, _ in replacements}
+    unapproved = [s["workflowRun"]["workflow"] for s in suites.get("nodes") or []
+                  if s["conclusion"] == "ACTION_REQUIRED" and s["workflowRun"]]
+    waiting = sorted({w["name"] for w in unapproved
+                      if w["resourcePath"] not in started and not IGNORE_CHECKS.search(w["name"])})
+
     for c in ctx:
         if c["__typename"] == "CheckRun":
             name = c["name"]
@@ -529,6 +543,9 @@ def ci_state(pr):
                 pending.append(name)
     if failing:
         return "failing", "failing: " + ", ".join(failing[:6])
+    if waiting:
+        UNSURE.add(pr["number"])  # once approved, it can pass between two sweeps and leave the listing as it was
+        return "pending", "waiting for approval to run: " + ", ".join(waiting[:6])
     if pending:
         return "pending", "running: " + ", ".join(pending[:6])
     if passed:
