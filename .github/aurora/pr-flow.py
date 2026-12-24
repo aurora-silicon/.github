@@ -668,8 +668,9 @@ def _merge_actions(ev, st, merged_log):
 def lane_reviewed_head(ev):
     """True when one of our accounts or the review App already posted a review on this exact head."""
     ids = set(CFG["our_accounts"]) | set(CFG["app_logins"])
-    return any(ev["reviews"].get(i) and ev["reviews"][i].get("oid") == ev["head"]
-               and ev["reviews"][i].get("state") in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
+    revs = ev.get("reviews") or {}
+    return any(revs.get(i) and revs[i].get("oid") == ev["head"]
+               and revs[i].get("state") in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
                for i in ids)
 
 
@@ -1012,8 +1013,7 @@ def main():
         repo, n = a.pr.split("#")
         pr = detail(repo, int(n))
         ev = evaluate(pr)
-        ev.pop("reviews")
-        print(json.dumps(ev, indent=1))
+        print(json.dumps({k: v for k, v in ev.items() if k != "reviews"}, indent=1))
         print("can_arm:", can_arm(ev), "needs:", needs_of(ev, {}))
         return
     lock = open(os.path.join(STATE_DIR, ".lock"), "w")
