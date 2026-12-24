@@ -123,6 +123,10 @@ def CR(n, c, t="2026-01-01T00:00:00Z", wf=".github/workflows/a.yml", app=15368, 
     return {"__typename": "CheckRun", "name": n, "status": s, "conclusion": c, "detailsUrl": "d", "startedAt": t,
             "checkSuite": {"app": {"databaseId": app}, "workflowRun": {"workflow": {"resourcePath": wf}} if wf else None}}
 C = lambda *cs: m.ci_state(pr([], checks=list(cs)))[0]
+PERF = lambda state: {"__typename": "StatusContext", "context": "perf-gate", "state": state, "targetUrl": None}
+check("advisory perf-gate failure does not block", C(CR("build", "SUCCESS"), PERF("FAILURE")), "ok")
+check("advisory perf-gate success is not CI", C(PERF("SUCCESS")), C())
+check("other failed statuses still block", C(CR("build", "SUCCESS"), dict(PERF("FAILURE"), context="perf-gate-build")), "failing")
 check("cancelled then newer success = ok", C(CR("pr-text", "CANCELLED", "T1"), CR("pr-text", "SUCCESS", "T2")), "ok")
 check("success then newer cancel = failing", C(CR("b", "SUCCESS", "T1"), CR("b", "CANCELLED", "T2")), "failing")
 check("same name other workflow = failing", C(CR("build", "CANCELLED", "T1", wf="x.yml"), CR("build", "SUCCESS", "T2", wf="y.yml")), "failing")
@@ -151,6 +155,25 @@ check("no reported CI retains the hardware-only path", C(), "none")
 old = dict(CR("build", "CANCELLED"), databaseId=1)
 new = dict(CR("build", None, t=None, s="QUEUED"), databaseId=2)
 check("new queued rerun supersedes cancellation", C(old, new), "pending")
+# a fork's run that waits for approval has a check suite and no check run
+def SU(name, c="ACTION_REQUIRED"): return {"conclusion": c, "workflowRun": {"workflow": {"name": name, "resourcePath": name + ".yml"}}}
+def W(suites, *cs, more=False):
+    p = pr([], checks=cs); p["commits"]["nodes"][0]["commit"]["checkSuites"] = {"pageInfo": {"hasNextPage": more}, "nodes": suites}
+    return m.ci_state(p)
+tests, text, own = SU("tests"), SU("pr-text"), SU("pr-readiness")
+check("runs waiting for approval = pending, each named once", W([tests, text, text, own]), ("pending", "waiting for approval to run: pr-text, tests"))
+check("skipped twin does not hide a waiting run", W([tests], CR("unit", "SKIPPED", wf="tests.yml")), ("pending", "waiting for approval to run: tests"))
+check("another workflow's success does not hide a waiting run",
+      W([tests, text], CR("pr-text", "SUCCESS", wf="pr-text.yml")), ("pending", "waiting for approval to run: tests"))
+check("waiting twin of a workflow that passed is ignored", W([tests], CR("unit", "SUCCESS", wf="tests.yml")), ("ok", "1 check passed"))
+check("waiting twin of a running workflow is ignored", W([tests], CR("unit", None, wf="tests.yml", s="IN_PROGRESS")), ("pending", "running: unit"))
+check("a failure is reported before a waiting run", W([tests], CR("lint", "FAILURE"))[0], "failing")
+check("a waiting run is reported before a running check",
+      W([tests], CR("lint", None, s="IN_PROGRESS")), ("pending", "waiting for approval to run: tests"))
+check("only this bot's own run waiting = no CI", W([own])[0], "none")
+check("a skipped workflow is not waiting", W([SU("kunit", "SKIPPED")], CR("unit", "SUCCESS", wf="tests.yml")), ("ok", "1 check passed"))
+check("more than 100 check suites reads as pending", W([], CR("unit", "SUCCESS"), more=True)[0], "pending")
+check("only the full query reads check suites", ["checkSuites(" in q for q in (m.DETAIL_Q_FULL, m.DETAIL_Q_BASIC)], [True, False])
 for label, value in (
     ("separate SHA", f"J615 passed on the previous build. Current commit {H[:8]}."),
     ("not yet", f"Not yet: J615 smoke passed {H[:8]}."),
@@ -164,7 +187,16 @@ for label, value in (
 ):
     check("row rejects " + label, m.is_row(value, H), False)
 check("row accepts measured pass", m.is_row(f"J615 {H[:8]} smoke passed, 0 failed units.", H), True)
+check("row accepts K-series board", m.is_row(f"K114s {H[:8]} booted clean, 0 failed units.", H), True)
+check("row accepts K116s board", m.is_row(f"K116s {H[:8]} passed 10/10 cycles.", H), True)
 check("row accepts nonzero ratio", m.is_row(f"J615 {H[:8]}: passed 10/10 deep-sleep cycles.", H), True)
+R_sec = lambda p: m.find_row(p, m.structure(p["body"])[0], H)[0]
+check("no runtime change exempts docs/host PR",
+      R_sec(pr([], body="**Tested:** No runtime change: host tests 12/12 passed.")), "ok")
+check("no runtime change verified on hardware is not an exemption",
+      R_sec(pr([], body=f"**Tested:** Host tests passed at {H[:8]}; no runtime change verified on hardware yet.")), "missing")
+check("no runtime effect tested yet is not an exemption",
+      R_sec(pr([], body="**Tested:** No runtime effect has been tested on J714s.")), "missing")
 check("Not yet field cannot supply a row",
       R(pr([], body=f"**Not yet:** J615 {H[:8]} smoke passed.")), "missing")
 check("carried row rejects caption", R(pr(["f.c"], body=f"J615 {X[:8]} smoke.")), "missing")
@@ -324,5 +356,40 @@ sf = tempfile.mktemp()
 run_main(P3, sf, tree_fail=False); run_main(P3, sf, tree_fail=False)
 P3["baseRefOid"] = TIP2
 check("PR without a carried row not re-read on a base move", run_main(P3, sf, tree_fail=False), 0)
+os.unlink(sf)
+# GitHub answers `files: null` when it cannot compute a diff (linux#7257): unknown, not a crash and not an empty PR
+RULES = [("/f.c", "gpu")]
+def ev_files(files, labels=(), checks=(CR("build", "SUCCESS"),), suites=()):
+    reset(); TREES[H] = {"f.c": "1"}
+    p = pr(["f.c"], body="Tested: " + f"J616s tested at {H[:8]}: boots, 0 failed units" + "\nRisk: two-way, M2",
+           checks=checks)
+    p["commits"]["nodes"][0]["commit"]["checkSuites"] = {"nodes": suites}
+    p.update(headRefOid=H, createdAt="2026-01-01T00:00:00Z", mergeable="MERGEABLE", title="t", author={"login": "u"}, files=files,
+             labels={"nodes": [{"name": l} for l in labels]}, latestOpinionatedReviews={"nodes": []}, reviewDecision="APPROVED",
+             reviews={"nodes": []})
+    p["latestOpinionatedReviews"]["nodes"] = [{"state": "APPROVED", "author": {"login": "r"}, "authorAssociation": "MEMBER",
+                                               "submittedAt": "2026-01-02T00:00:00Z", "url": "u", "commit": {"oid": H}}]
+    want, _, body, _, _ = m.evaluate(p, RULES, "")
+    return "ready-to-merge" in want, sorted(l for l in want if l.startswith("area:")), 1 in m.UNSURE, "no file list" in body
+check("known files: ready, area set", ev_files({"totalCount": 1, "nodes": [{"path": "f.c", "changeType": "MODIFIED"}]}), (True, ["area:gpu"], False, False))
+check("null file list: not ready, areas kept, read again", ev_files(None, ["area:gpu"]), (False, ["area:gpu"], True, True))
+check("null file nodes: same", ev_files({"totalCount": 0, "nodes": None}), (False, [], True, True))
+check("empty file list is known", ev_files({"totalCount": 0, "nodes": []}), (True, [], False, False))
+check("approved with a row, no CI: ready", ev_files({"totalCount": 0, "nodes": []}, checks=())[0], True)
+check("approved with a row, runs waiting for approval: not ready", ev_files({"totalCount": 0, "nodes": []}, checks=(), suites=[tests, text])[0], False)
+P4 = dict(P); P4["_labels"] = []; P4["files"] = None
+sf = tempfile.mktemp()
+nulls = [run_main(P4, sf, tree_fail=False) for _ in range(3)]
+P4["files"] = P["files"]
+run_main(P4, sf, tree_fail=False); run_main(P4, sf, tree_fail=False)
+check("null file list re-read every sweep until known", (nulls, run_main(P4, sf, tree_fail=False)), ([1, 1, 1], 0))
+os.unlink(sf)
+# an approved run can pass between two sweeps and leave the listing as it was
+P5 = dict(P); P5["_labels"] = []; P5["commits"] = {"nodes": [{"commit": {"checkSuites": {"nodes": [tests]}}}]}
+sf = tempfile.mktemp()
+waits = [run_main(P5, sf, tree_fail=False) for _ in range(3)]
+P5["commits"] = pr([], checks=[CR("unit", "SUCCESS", wf="tests.yml")])["commits"]
+run_main(P5, sf, tree_fail=False); run_main(P5, sf, tree_fail=False)
+check("waiting run re-read every sweep until it has run", (waits, run_main(P5, sf, tree_fail=False)), ([1, 1, 1], 0))
 os.unlink(sf)
 sys.exit(1 if fails else 0)

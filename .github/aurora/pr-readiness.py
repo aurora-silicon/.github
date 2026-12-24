@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1"
-LOGIC = "2"  # bump when evaluation changes: the next sweep re-reads every PR
+LOGIC = "4"  # bump when evaluation changes: the next sweep re-reads every PR
 MARKER = "<!-- aurora-pr-readiness"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -51,7 +51,7 @@ POLICY = "https://github.com/aurora-silicon/agent-guidelines/blob/main"
 # is never touched, except hw-row-ok, which it removes on a new head.
 STATE_LABELS = {
     "ready-to-merge": ("0e8a16", "Meets the merge policy: merge it (bot)"),
-    "needs-review": ("fbca04", "No approving review from Core, Omarchy Mac or Aurora Maintainers yet (bot)"),
+    "needs-review": ("fbca04", "No approving review from a code owner yet (bot)"),
     "needs-hw-row": ("d4c5f9", "No hardware row at the PR head (bot)"),
     "changes-requested": ("e99695", "A reviewer requested changes (bot)"),
     "ci-failing": ("b60205", "A check failed at the PR head (bot)"),
@@ -64,7 +64,8 @@ BOT_LOGINS = {x for x in os.environ.get("BOT_LOGINS", "github-actions,github-act
 TRUSTED = {"OWNER", "MEMBER"}
 TRUSTED_BOTS = {x for x in os.environ.get("TRUSTED_BOTS", "aurora-silicon-review,aurora-silicon-review[bot]").split(",") if x}
 HWOK_LABEL = "hw-row-ok"
-IGNORE_CHECKS = re.compile(r"pr-readiness|readiness", re.I)
+# This bot's own check, and advisory statuses that people weigh themselves.
+IGNORE_CHECKS = re.compile(r"pr-readiness|readiness|^perf-gate$", re.I)
 # Checks whose verdict is about the PR text (title/body), not the code. A body
 # edit starts a new run at the same head, so only the newest run of the job
 # describes the current text: an older failed run is superseded by it.
@@ -79,7 +80,12 @@ GENS = {  # chip -> generation label
     "neo": "T8140",
 }
 CHIP_GEN = {c: g for g, cs in GENS.items() for c in cs.split()}
-MAC_RE = re.compile(r"(?<![\w/.-])(J\d{3}[a-z]{0,2}|T[68]\d{3}|M[1-5](?: (?:Pro|Max|Ultra|Air|mini))?|Neo|MacBook(?: \w+)?|Mac ?mini|iMac|Mac Studio)(?![\w/.-])", re.I)
+MAC_RE = re.compile(r"(?<![\w/.-])([JK]\d{3}[a-z]{0,2}|T[68]\d{3}|M[1-5](?: (?:Pro|Max|Ultra|Air|mini))?|Neo|MacBook(?: \w+)?|Mac ?mini|iMac|Mac Studio)(?![\w/.-])", re.I)
+NO_RUNTIME_RE = re.compile(
+    r"\bno\s+runtime\s+(?:change|effect)\b"
+    r"(?!\s+(?:(?:was|is|has\s+been|yet|currently)\s+)*(?:verified|tested|proven|checked|run|observed)\b)",
+    re.I,
+)
 ZERO_FAILURE_RE = re.compile(
     r"(?:\b(?:0|zero|no)\s+fail(?:s|ed|ures?)?\b"
     r"|\bfail(?:s|ed|ures?)?\s*[=:]?\s*0\b)",
@@ -210,7 +216,7 @@ query($owner:String!,$name:String!,$n:Int!){
       latestOpinionatedReviews(first:30){nodes{state author{login} authorAssociation submittedAt url commit{oid}}}
       reviews(last:30){pageInfo{hasPreviousPage startCursor} nodes{state body url author{login} authorAssociation submittedAt commit{oid}}}
       comments(last:100){totalCount nodes{databaseId body url author{login} authorAssociation createdAt}}
-      commits(last:1){nodes{commit{oid committedDate statusCheckRollup{state contexts(first:100){
+      commits(last:1){nodes{commit{oid committedDate SUITES statusCheckRollup{state contexts(first:100){
         pageInfo{hasNextPage endCursor} nodes{CTX_NODES}}}}}}}}}
 """
 # The rest of a head's check contexts, 100 at a time (heads with re-runs and twin events pass 100).
@@ -224,9 +230,10 @@ CTX_NODES = """
         ... on CheckRun{name status conclusion detailsUrl databaseId startedAt CHECK_SUITE}
         ... on StatusContext{context state targetUrl}"""
 CHECK_SUITE = "checkSuite{app{databaseId} workflowRun{workflow{resourcePath}}}"
+SUITES = "checkSuites(first:100){pageInfo{hasNextPage} nodes{conclusion workflowRun{workflow{name resourcePath}}}}"
 MAX_CONTEXT_PAGES = 10  # 1000 contexts; beyond that the CI row is "pending" (never read as passed)
-DETAIL_Q_FULL = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
-DETAIL_Q_BASIC = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
+DETAIL_Q_FULL = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE).replace("SUITES", SUITES)
+DETAIL_Q_BASIC = DETAIL_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "").replace(" SUITES", "")
 MORE_Q_FULL = MORE_Q.replace("CTX_NODES", CTX_NODES).replace("CHECK_SUITE", CHECK_SUITE)
 MORE_Q_BASIC = MORE_Q.replace("CTX_NODES", CTX_NODES).replace(" CHECK_SUITE", "")
 full_checks = [True]  # False once the token cannot read workflow runs
@@ -491,6 +498,19 @@ def ci_state(pr):
                 return True
         return False
 
+    # A fork's run that waits for a maintainer's approval has a check suite
+    # but no check, so the contexts do not show it. It is outstanding CI
+    # unless its workflow is already pending or passed at this head: an edit
+    # starts another run there, and that one may never be approved.
+    suites = ((pr["commits"]["nodes"] or [{}])[0].get("commit") or {}).get("checkSuites") or {}
+    if (suites.get("pageInfo") or {}).get("hasNextPage"):
+        pending.append("more than 100 check suites at this head (not all read)")
+    started = {wf for _, wf, _ in replacements}
+    unapproved = [s["workflowRun"]["workflow"] for s in suites.get("nodes") or []
+                  if s["conclusion"] == "ACTION_REQUIRED" and s["workflowRun"]]
+    waiting = sorted({w["name"] for w in unapproved
+                      if w["resourcePath"] not in started and not IGNORE_CHECKS.search(w["name"])})
+
     for c in ctx:
         if c["__typename"] == "CheckRun":
             name = c["name"]
@@ -525,6 +545,9 @@ def ci_state(pr):
                 pending.append(name)
     if failing:
         return "failing", "failing: " + ", ".join(failing[:6])
+    if waiting:
+        UNSURE.add(pr["number"])  # once approved, it can pass between two sweeps and leave the listing as it was
+        return "pending", "waiting for approval to run: " + ", ".join(waiting[:6])
     if pending:
         return "pending", "running: " + ", ".join(pending[:6])
     if passed:
@@ -743,7 +766,7 @@ def body_row_lines(body):
 
 
 def find_row(pr, sec, head):
-    if re.search(r"no runtime (change|effect)", sec.get("tested", ""), re.I):
+    if NO_RUNTIME_RE.search(sec.get("tested", "")):
         return "ok", "not needed: no runtime change"
     sources = [("the PR body", list(body_row_lines(pr["body"] or "")))]
     for c in reversed(pr["comments"]["nodes"]):
@@ -827,9 +850,9 @@ def review_state(pr, head):
     elif agent and agent[0] == "MERGE":
         state = ("ok", f"[review verdict MERGE at `{short(head)}`]({agent[1]}); no GitHub approval yet, so approve it or merge through the bypass (`--admin`)")
     elif approvals:
-        state = ("missing", "approved by " + ", ".join(w for w, _ in approvals) + ", but GitHub does not count it yet (code owner from Core, Omarchy Mac or Aurora Maintainers needed, or approval went stale)")
+        state = ("missing", "approved by " + ", ".join(w for w, _ in approvals) + ", but GitHub does not count it yet (it must come from a team in .github/CODEOWNERS, or it went stale)")
     else:
-        state = ("missing", "needs one approving review from Core, Omarchy Mac or Aurora Maintainers (not the author)")
+        state = ("missing", "needs one approving review from a code owner (not the author)")
     ch = ("ok", "none") if not changes else ("open", "requested by " + ", ".join(f"[{w}]({r['url']})" for w, r in changes))
     if agent and agent[0] in ("FINISH", "HOLD", "CLOSE") and not changes:
         ch = ("open", f"[review verdict {agent[0]} at `{short(head)}`]({agent[1]})")
@@ -876,6 +899,11 @@ def evaluate(pr, rules, prev_hwok):
         hwok_head = ""
     conflict = pr["mergeable"] == "CONFLICTING"
     unknown = pr["mergeable"] == "UNKNOWN"
+    # GitHub answers `files: null` when it cannot compute the diff. That is
+    # not an empty PR: keep the areas it had and read it again next sweep.
+    files_known = (pr.get("files") or {}).get("nodes") is not None
+    if not files_known:
+        UNSURE.add(pr["number"])
     held = bool(labels & HOLD_LABELS)
 
     want = set()
@@ -892,14 +920,16 @@ def evaluate(pr, rules, prev_hwok):
     if missing:
         want.add("needs-template")
     ready = (ci in ("ok", "none") and rv == "ok" and row == "ok" and ch == "ok"
-             and not conflict and not unknown and not held and (not missing or not new_pr))
+             and not conflict and not unknown and files_known and not held and (not missing or not new_pr))
     if ready:
         want.add("ready-to-merge")
     if door:
         want.add("door:" + door)
     want |= blast_labels(blast)
-    files = [f["path"] for f in pr["files"]["nodes"]]
-    want |= areas_for(files, rules)
+    if files_known:
+        want |= areas_for([f["path"] for f in pr["files"]["nodes"]], rules)
+    else:
+        want |= {l for l in labels if l.startswith("area:")}
 
     def mark(ok):
         return "ok" if ok else "**no**"
@@ -922,8 +952,10 @@ def evaluate(pr, rules, prev_hwok):
         lines.append(f"| PR text | ok | Risk: {door} · {blast} |")
     if held:
         lines.append("| Hold | **no** | labelled `" + "`, `".join(sorted(labels & HOLD_LABELS)) + "` by a maintainer |")
+    if not files_known:
+        lines.append("| Changed files | not known yet | GitHub returned no file list for this PR (checked again on the next run) |")
     extra = sorted(l for l in want if l.startswith("area:"))
-    lines += ["", "Areas: " + (", ".join(f"`{a}`" for a in extra) if extra else "none matched in CODEOWNERS")]
+    lines += ["", "Areas: " + (", ".join(f"`{a}`" for a in extra) if extra else "none matched in CODEOWNERS" if files_known else "not known yet")]
     if ready:
         lines.append(f"Merge: `gh pr merge {pr['number']} --merge` (Owners and Core through the bypass: add `--admin`).")
     lines += ["", f"<sub>Updated by [pr-readiness](https://github.com/aurora-silicon/.github/blob/main/.github/workflows/pr-readiness.yml) on pushes, edits, reviews and comments, and on a schedule. Rules: [merge policy]({POLICY}/policy/merge-policy.md) · [labels](https://github.com/aurora-silicon/.github/blob/main/docs/pr-readiness.md).</sub>"]
