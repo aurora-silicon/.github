@@ -416,7 +416,6 @@ if "speakerguardd#54" not in open(cfg["queue_file"]).read():
 else:
     print("ok   main: stale evaluation still listed in the queue")
 
-
 # ---------------------------------------------------------------- SLA reassign skips non-collaborators
 # 12-09: ci-runner-canary#2/#4 SLA reassign to maralcbr hit HTTP 422 (not a collaborator) on every run.
 def assign_case(noncollab_refuses, state):
@@ -463,6 +462,111 @@ if asked != ["maralcbr"]:
     print(f"FAIL assign: non-collaborator bar should expire after {F.NONCOLLAB_DAYS} days: {asked}")
 else:
     print("ok   assign: non-collaborator bar expires (collaborator may have been added)")
+
+# ---------------------------------------------------------------- lane review routing fixes (12-24)
+# 1. Don't assign or bounce a PR to a reviewer lane once our account/App already reviewed the exact head.
+# 2. Route .github/workflows/ and .github/CODEOWNERS PRs to Owners, never a reviewer lane.
+# 3. Reassign immediately when a PR is assigned to a retired reviewer lane.
+# 4. Retry/catch RemoteDisconnected without crashing the sweep.
+F.CFG["reviewer_lanes"] = ["B4-REVIEW", "REVIEW10"]
+F.CFG["app_logins"] = ["aurora-silicon-review"]
+F.CFG["owners_logins"] = ["RyanTheTide", "DjDeveloperr"]
+F.DRY = False
+lane_msgs = {}
+orig_append = F.lane_append
+F.lane_append = lambda ln, lines: lane_msgs.setdefault(ln, []).extend(lines)
+asked_users = []
+
+
+def fake_assign_call(method, path, body=None, kind="read", tries=4):
+    if method == "POST" and path.endswith("/requested_reviewers"):
+        asked_users.append((path, body["reviewers"]))
+    return {}
+
+
+F.call = fake_assign_call
+F.counts.clear()
+recent = (F.NOW - F.dt.timedelta(minutes=20)).isoformat()
+
+# Case 1: MERGETRAIN6 already commented on linux#7777 at exact head -> clear stale lane assignment, no new lane line.
+ev_7777 = dict(ev_of("linux", 7777, H1, ready=False, approved=False), author="DjDeveloperr", ours=False,
+               need_review=True, owner_review=False,
+               reviews={"RyanTheTide": {"state": "COMMENTED", "at": recent, "oid": H1, "url": "u", "body": "waits on sleep row"}})
+st_routing = {"prs": {"linux#7777": {"assigned": {"who": "B4-REVIEW", "kind": "lane", "at": recent, "head": H1}}}}
+F.assign_reviews([ev_7777], st_routing, {"DjDeveloperr": 50}, {})
+if st_routing["prs"]["linux#7777"].get("assigned") or lane_msgs:
+    fail += 1
+    print(f"FAIL routing: already-reviewed head re-assigned: st={st_routing} msgs={lane_msgs}")
+elif F.needs_of(ev_7777, st_routing["prs"]["linux#7777"])[1] != "reviewed at head":
+    fail += 1
+    print(f"FAIL routing: needs_of should say reviewed at head, got {F.needs_of(ev_7777, st_routing['prs']['linux#7777'])}")
+else:
+    print("ok   routing: exact-head lane review clears assignment and suppresses re-routing")
+
+# Case 2: workflow PR (linux#8098) authored by DjDeveloperr -> cleared from lane, requested from RyanTheTide (Owner).
+lane_msgs.clear()
+asked_users.clear()
+F.counts.clear()
+ev_8098 = dict(ev_of("linux", 8098, H1, ready=False, approved=False), author="DjDeveloperr", ours=False,
+               need_review=True, owner_review=True,
+               reviews={"RyanTheTide": {"state": "COMMENTED", "at": recent, "oid": H1, "url": "u", "body": "needs owner"}})
+st_8098 = {"prs": {"linux#8098": {"assigned": {"who": "B4-REVIEW", "kind": "lane", "at": recent, "head": H1}}}}
+F.assign_reviews([ev_8098], st_8098, {"DjDeveloperr": 50}, {})
+if st_8098["prs"]["linux#8098"].get("assigned", {}).get("who") != "RyanTheTide" or lane_msgs or not asked_users:
+    fail += 1
+    print(f"FAIL routing: workflow PR not routed to Owner: st={st_8098} msgs={lane_msgs} asked={asked_users}")
+else:
+    print("ok   routing: .github/workflows/ PR routed to Owner (RyanTheTide), never a lane")
+
+# Case 3: PR assigned to retired lane REVIEW7 (within 4h SLA) -> reassigned immediately to active lane.
+lane_msgs.clear()
+asked_users.clear()
+F.counts.clear()
+ev_ret = dict(ev_of("mesa", 4244, H2, ready=False, approved=False), author="DjDeveloperr", ours=False,
+              need_review=True, owner_review=False, reviews={})
+st_ret = {"prs": {"mesa#4244": {"assigned": {"who": "REVIEW7", "kind": "lane", "at": recent, "head": H2}}}}
+F.assign_reviews([ev_ret], st_ret, {"DjDeveloperr": 50}, {})
+got_lane = st_ret["prs"]["mesa#4244"].get("assigned", {}).get("who")
+if got_lane not in ("B4-REVIEW", "REVIEW10") or not lane_msgs.get(got_lane):
+    fail += 1
+    print(f"FAIL routing: retired lane not immediately reassigned: got={got_lane} msgs={lane_msgs}")
+else:
+    print(f"ok   routing: retired lane REVIEW7 immediately reassigned to {got_lane}")
+
+# Case 4: push moves head after lane review -> lane routing resumes for the new head.
+lane_msgs.clear()
+F.counts.clear()
+ev_moved = dict(ev_of("linux", 7778, H2, ready=False, approved=False), author="DjDeveloperr", ours=False,
+                need_review=True, owner_review=False,
+                reviews={"RyanTheTide": {"state": "COMMENTED", "at": recent, "oid": H1, "url": "u", "body": "old head"}})
+st_moved = {"prs": {}}
+F.assign_reviews([ev_moved], st_moved, {"DjDeveloperr": 50}, {})
+if not st_moved["prs"]["linux#7778"].get("assigned"):
+    fail += 1
+    print(f"FAIL routing: new head after older-head lane review should assign: {st_moved}")
+else:
+    print("ok   routing: new head after older-head lane review resumes normal lane assignment")
+
+F.lane_append = orig_append
+
+# Case 5: RemoteDisconnected in detail/evaluate is caught cleanly (degrades to stale cache, no crash).
+orig_detail = F.detail
+
+
+def boom_detail(repo, n):
+    raise F.http.client.RemoteDisconnected("Remote end closed connection without response")
+
+
+F.detail = boom_detail
+try:
+    w = run_main([(ev_of("speakerguardd", 56, H3), False, False)])
+    if merges(w) or "speakerguardd#56" not in open(cfg["queue_file"]).read():
+        fail += 1
+        print(f"FAIL main: RemoteDisconnected mishandled: writes={w}")
+    else:
+        print("ok   main: RemoteDisconnected caught cleanly without crashing sweep")
+finally:
+    F.detail = orig_detail
 
 print(f"{'FAIL' if fail else 'PASS'}: {fail} failing")
 sys.exit(1 if fail else 0)

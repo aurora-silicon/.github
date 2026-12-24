@@ -42,6 +42,7 @@ never printed or stored.
 import argparse
 import datetime as dt
 import fcntl
+import http.client
 import importlib.util
 import base64
 import json
@@ -174,7 +175,7 @@ def call(method, path, body=None, kind="read", tries=4):
                 time.sleep(int(e.headers.get("Retry-After") or 0) or 15 * (attempt + 1))
                 continue
             raise RuntimeError(f"{method} {path}: HTTP {e.code}: {msg}")
-        except urllib.error.URLError as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
             if attempt < tries - 1:
                 time.sleep(10)
                 continue
@@ -264,7 +265,8 @@ def strict_rows(pr, repo, head, labels):
     """
     sec, _, _, _ = R.structure(pr["body"] or "")
     tested, notyet = sec.get("tested", ""), sec.get("not yet", "")
-    no_runtime = re.search(r"no runtime (change|effect)", tested, re.I)
+    no_runtime_re = getattr(R, "NO_RUNTIME_RE", re.compile(r"no runtime (change|effect)", re.I))
+    no_runtime = no_runtime_re.search(tested)
     if OWED_RE.search(tested) or (notyet and (re.search(r"\b(rows?|hardware|regression)\b", notyet, re.I) or R.MAC_RE.search(notyet))
                                   and not re.fullmatch(r"\W*(nothing|none|n/?a)\W*", notyet, re.I)):
         return "rows owed (Tested / Not yet)"
@@ -280,7 +282,7 @@ def strict_rows(pr, repo, head, labels):
         for line in t.splitlines():
             if R.is_row(line, head):
                 names = [m.group(0).lower().replace(" ", "") for m in R.MAC_RE.finditer(line)]
-                boards = [x for x in names if re.fullmatch(r"j\d{3}[a-z]{0,2}", x)]
+                boards = [x for x in names if re.fullmatch(r"[jk]\d{3}[a-z]{0,2}", x)]
                 macs.update(boards or names[:1])  # 'J413 M2 Air' is one Mac
     if not macs:
         return "no hardware row at the head SHA"
@@ -334,10 +336,13 @@ def evaluate(pr):
         manual = ",".join(sorted(labels & set(CFG["manual_labels"])))
     elif CFG.get("manual_title_re") and re.search(CFG["manual_title_re"], pr["title"], re.I):
         manual = "boot object / Stage 1"
+    files = [f["path"] for f in ((pr.get("files") or {}).get("nodes") or [])]
+    owner_review = any(p.startswith(".github/workflows/") or p == ".github/CODEOWNERS" for p in files)
     return {
         "v": EV_VERSION,
         "rows_why": rows_why,
         "manual": manual,
+        "owner_review": owner_review,
         "repo": repo, "n": pr["number"], "url": pr["url"], "title": " ".join(pr["title"].split())[:70],
         "author": author, "ours": author in CFG["our_accounts"], "member": author in MEMBERS or pr.get("authorAssociation") in ("OWNER", "MEMBER", "COLLABORATOR"),
         "private": pr["repository"]["isPrivate"], "head": head, "base": pr["baseRefName"], "base_ok": base_ok,
@@ -479,7 +484,7 @@ def oneline(text, n=280):
 
 # ---------------------------------------------------------------- actions
 
-EV_VERSION = 6  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
+EV_VERSION = 7  # bump when the arm/merge gate changes: older cached evaluations never arm or merge
 HOLDS = {}  # PR key -> lane line that holds it (filled per run by lane_holds)
 EXPLICIT_HOLD_RE = re.compile(r"\bHOLD\b|do ?n[o']t merge|do-not-merge|rows? owed", re.I)
 HOLD_RE = re.compile(r"\bFAIL(ED|S|URES?)?\b|\bregress(ion|ed|es)\b|\breverted?\b", re.I)
@@ -872,6 +877,15 @@ def _merge_actions(ev, st, merged_log):
             LIVE_ARMS.setdefault(ev["repo"], set()).add(key)
 
 
+def lane_reviewed_head(ev):
+    """True when one of our accounts or the review App already posted a review on this exact head."""
+    ids = set(CFG["our_accounts"]) | set(CFG["app_logins"])
+    revs = ev.get("reviews") or {}
+    return any(revs.get(i) and revs[i].get("oid") == ev["head"]
+               and revs[i].get("state") in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
+               for i in ids)
+
+
 def needs_of(ev, st):
     """(needs, who) for the queue."""
     if ev["excluded"]:
@@ -894,7 +908,7 @@ def needs_of(ev, st):
     if "ci" in b:
         return "ci", ev["author"] if not ev["ours"] else (st.get("route", {}).get("lane") or "author lane")
     asg = st.get("assigned")
-    who = asg["who"] if asg else (", ".join(ev["requested"]) or ("team: " + ", ".join(ev["teams"]) if ev["teams"] else "nobody"))
+    who = asg["who"] if asg else (", ".join(ev["requested"]) or ("team: " + ", ".join(ev["teams"]) if ev["teams"] else ("reviewed at head" if lane_reviewed_head(ev) else "nobody")))
     if ev["need_review"] and "hw-row" in b:
         return "review+row", who
     if ev["need_review"]:
@@ -947,7 +961,9 @@ def assign_reviews(evs, state, active, index):
                 continue
             cmp = f"https://github.com/{ORG}/{ev['repo']}/compare/{r['oid'][:12]}..{ev['head'][:12]}"
             if who in CFG["our_accounts"] or who.endswith("[bot]") or who in CFG["app_logins"]:
-                lane = (a or {}).get("who") if (a or {}).get("kind") == "lane" else CFG["reviewer_lanes"][0]
+                if ev.get("owner_review") or not lanes:
+                    continue
+                lane = (a or {}).get("who") if (a or {}).get("kind") == "lane" and (a or {}).get("who") in lanes else lanes[0]
                 lane_lines.setdefault(lane, []).append(f"RE-REVIEW {ev['url']} at {ev['head'][:8]} (delta since your {r['state'].lower()} review: {cmp})")
                 done[who] = ev["head"]
             elif (who in active or who in CFG.get("rerequest_ok", [])) and who not in barred(state, ev["repo"]):
@@ -963,29 +979,49 @@ def assign_reviews(evs, state, active, index):
                     done[who] = ev["head"]
         if not ev["need_review"] or "fix" in ev["blockers"]:
             if a and not ev["need_review"]:
+                load[a["who"]] = max(0, load.get(a["who"], 1) - 1)
                 st.pop("assigned", None)
             continue
-        if a:
-            ids = [a["who"]] if a["kind"] == "user" else CFG["our_accounts"] + CFG["app_logins"]
-            reviewed = any(ev["reviews"].get(i) and ts(ev["reviews"][i]["at"]) > ts(a["at"]) for i in ids)
-            if reviewed:
-                st.pop("assigned", None)
-                a = None
-            elif hours(ts(a["at"])) < sla:
-                continue
-        others = [x for x in ev["requested"] if x not in CFG["our_accounts"] and x in active and (not a or x != a["who"])]
-        if not a and others:
-            req_t = min(ts(ev["req_at"].get(x)) or ts(ev["created"]) for x in others)
-            if hours(req_t) < sla:
-                continue  # an active human is already asked and inside the SLA
-        tried = set(st.get("tried", []))
-        if ev["ours"] and not CFG.get("lanes_review_ours"):
+        owners = CFG.get("owners_logins", ["RyanTheTide", "DjDeveloperr"])
+        if ev.get("owner_review"):
+            pool, kind = [u for u in owners if u != ev["author"]], "user"
+        elif ev["ours"] and not CFG.get("lanes_review_ours"):
             pool, kind = humans, "user"
         elif not ev["ours"]:
             pool = [l for l in lanes if ev["repo"] in CFG["lane_repos"].get(l, [ev["repo"]]) or not CFG["lane_repos"].get(l)]
             kind = "lane"
         else:
             pool, kind = lanes, "lane"
+        if kind == "lane" and lane_reviewed_head(ev):
+            # A reviewer lane already reviewed this exact head (e.g. commented while waiting on a
+            # hardware row or prerequisite): don't re-assign or bounce it until the head moves.
+            if a and a["kind"] == "lane":
+                load[a["who"]] = max(0, load.get(a["who"], 1) - 1)
+                st.pop("assigned", None)
+            continue
+        if a:
+            if a["kind"] == "lane" and (a["who"] not in lanes or kind != "lane"):
+                load[a["who"]] = max(0, load.get(a["who"], 1) - 1)
+                st.pop("assigned", None)
+                a = None
+            else:
+                ids = [a["who"]] if a["kind"] == "user" else CFG["our_accounts"] + CFG["app_logins"]
+                reviewed = any(ev["reviews"].get(i) and ts(ev["reviews"][i]["at"]) > ts(a["at"]) for i in ids)
+                if reviewed:
+                    load[a["who"]] = max(0, load.get(a["who"], 1) - 1)
+                    st.pop("assigned", None)
+                    a = None
+                elif hours(ts(a["at"])) < sla:
+                    continue
+        if ev.get("owner_review"):
+            others = [x for x in ev["requested"] if x != ev["author"] and x in owners and (not a or x != a["who"])]
+        else:
+            others = [x for x in ev["requested"] if x not in CFG["our_accounts"] and x in active and (not a or x != a["who"])]
+        if not a and others:
+            req_t = min(ts(ev["req_at"].get(x)) or ts(ev["created"]) for x in others)
+            if hours(req_t) < sla:
+                continue  # an active human is already asked and inside the SLA
+        tried = set(st.get("tried", []))
         caps = CFG["human_caps"] if kind == "user" else CFG["lane_caps"]
         prev = a["who"] if a else None
         base_excl = {ev["author"]} | ({prev} if prev else set())
@@ -1205,8 +1241,7 @@ def main():
         repo, n = a.pr.split("#")
         pr = detail(repo, int(n))
         ev = evaluate(pr)
-        ev.pop("reviews")
-        print(json.dumps(ev, indent=1))
+        print(json.dumps({k: v for k, v in ev.items() if k != "reviews"}, indent=1))
         print("can_arm:", can_arm(ev), "needs:", needs_of(ev, {}))
         return
     lock = open(os.path.join(STATE_DIR, ".lock"), "w")
@@ -1262,7 +1297,7 @@ def main():
             try:
                 pr = detail(p["repository"]["name"], p["number"])
                 ev = evaluate(pr)
-            except (RuntimeError, SystemExit, KeyError, TypeError) as e:
+            except (RuntimeError, SystemExit, KeyError, TypeError, OSError, http.client.HTTPException) as e:
                 log(f"{k}: {e}")
                 if st.get("ev"):
                     evs.append(st["ev"])
