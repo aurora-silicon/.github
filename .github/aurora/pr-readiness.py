@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 
 VERSION = "1"
-LOGIC = "4"  # bump when evaluation changes: the next sweep re-reads every PR
+LOGIC = "5"  # bump when evaluation changes: the next sweep re-reads every PR
 MARKER = "<!-- aurora-pr-readiness"
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 TOKEN = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
@@ -100,6 +100,10 @@ RESULT_RE = re.compile(
     r"\b(?:booted|boots|ran|tested|pass(?:es|ed)?|ok|clean|works?|working|verified"
     r"|resumed|woke|no change)\b", re.I
 )
+PASS_RE = re.compile(r"\bpass(?:es|ed)?\b", re.I)
+PLACEHOLDER_RE = re.compile(
+    r"(?:<|&lt;)\s*(?:your\s+)?(?:mac(?:book)?|board|model|machine|device)\b[^<>&\n]*(?:>|&gt;)", re.I
+)
 NOT_ROW_RE = re.compile(
     r"^\W*(?:(?:forward-)?(?:merged?|rebased?|cherry-picked)\b"
     r"|(?:not\s+yet|still\s+to\s+run|todo)\s*:)",
@@ -109,6 +113,7 @@ NEGATED_ROW_RE = re.compile(
     r"(?:"
     r"\b(?:not|never|n't|hasn't|haven't|didn't|wasn't|weren't)\s+(?:yet\s+)?(?:been\s+)?"
     r"(?:boot(?:ed|s|ing)?|test(?:ed|s|ing)?|re-?test(?:ed|ing)?|run|ran|re-?run|verified|tried)\b"
+    r"|\b(?:not|no|never|without|\w+n't)\s+(?:yet\s+)?(?:a\s+)?[`*]*pass(?:ed|es)?\b"
     r"|\b(?:untested|unbooted)\b"
     r"|\bno\s+(?:hardware\s+)?(?:row|boot|test)\b"
     r"|\bwould\s+(?:do|suffice|cover)\b"
@@ -565,9 +570,9 @@ def head_prefix_in(text, head):
     return False
 
 
-def row_sentences(line):
+def row_sentences(line, *, comment=False):
     """Yield affirmative evidence from a line with no pending or failed result."""
-    if NOT_ROW_RE.search(line) or NEGATED_ROW_RE.search(line):
+    if NOT_ROW_RE.search(line) or NEGATED_ROW_RE.search(line) or PLACEHOLDER_RE.search(line):
         return
     if FAILED_ROW_RE.search(ZERO_FAILURE_RE.sub("", line)) or ZERO_SUCCESS_RE.search(line):
         return
@@ -575,6 +580,9 @@ def row_sentences(line):
         return
     for sentence in SENT_SPLIT_RE.split(line):
         evidence = re.sub(r"^\s*(?:[-*]\s+)?(?:\*\*)?tested:\*{0,2}\s*", "", sentence, flags=re.I)
+        # A comment may report a successful boot while other tests are still open.
+        if comment and not PASS_RE.search(evidence):
+            continue
         if MAC_RE.search(evidence) and (RESULT_RE.search(evidence) or ZERO_FAILURE_RE.search(evidence)):
             yield evidence
 
@@ -763,39 +771,48 @@ def body_row_lines(body):
         yield raw
 
 
+def row_evidence(pr):
+    """Yield the source and sentence together so both SHA checks use the same rules."""
+    for line in body_row_lines(pr["body"] or ""):
+        for sentence in row_sentences(line):
+            yield "the PR body", sentence
+    for c in reversed(pr["comments"]["nodes"]):
+        if MARKER in (c["body"] or ""):
+            continue
+        for line in strip_comments(c["body"] or "").splitlines():
+            for sentence in row_sentences(line, comment=True):
+                yield f"[comment]({c['url']})", sentence
+
+
 def find_row(pr, sec, head):
     if NO_RUNTIME_RE.search(sec.get("tested", "")):
         return "ok", "not needed: no runtime change"
-    sources = [("the PR body", list(body_row_lines(pr["body"] or "")))]
-    for c in reversed(pr["comments"]["nodes"]):
-        if MARKER not in (c["body"] or ""):
-            sources.append((f"[comment]({c['url']})", strip_comments(c["body"] or "").splitlines()))
-    for where, lines in sources:
-        for line in lines:
-            if is_row(line, head):
-                return "ok", f"{where} at `{short(head)}`"
+    earlier = []
+    for where, sentence in row_evidence(pr):
+        if head_prefix_in(sentence, head):
+            return "ok", f"{where} at `{short(head)}`"
+        earlier.append((where, sentence))
     # A row at an earlier commit still counts when the PR's changed files
     # are byte-identical at the head (a merge of the base branch, a clean
     # rebase, or a candidate that carries the PR unchanged).
     tried, unsure = set(), False
-    for where, lines in sources:
-        for sentence in (sentence for line in lines for sentence in row_sentences(line)):
-            for tok in HEX_RE.findall(sentence.lower()):
-                if tok in tried or head.startswith(tok) or len(tried) >= MAX_EQUIV or re.fullmatch(r"20\d{6}", tok):
-                    continue
-                tried.add(tok)
-                sha = resolve_sha(tok)
-                eq = same_pr_files(pr, sha, head) if sha else False
-                if eq:
-                    CARRIED.add(pr["number"])
-                    return "ok", (f"{where} at `{short(sha)}`; the changed files are byte-identical "
-                                  f"at `{short(head)}`")
-                if eq is None:
-                    unsure = True
+    for where, sentence in earlier:
+        for tok in HEX_RE.findall(sentence.lower()):
+            if tok in tried or head.startswith(tok) or len(tried) >= MAX_EQUIV or re.fullmatch(r"20\d{6}", tok):
+                continue
+            tried.add(tok)
+            sha = resolve_sha(tok)
+            eq = same_pr_files(pr, sha, head) if sha else False
+            if eq:
+                CARRIED.add(pr["number"])
+                return "ok", (f"{where} at `{short(sha)}`; the changed files are byte-identical "
+                              f"at `{short(head)}`")
+            if eq is None:
+                unsure = True
     if unsure:
         return "missing", (f"no line with the head SHA `{short(head)}`; a row at an earlier commit could not "
                            "be compared yet (checked again on the next run)")
-    return "missing", f"no line with the head SHA `{short(head)}`, a Mac and a result in the PR body or a comment"
+    return "missing", f"no line with the head SHA `{short(head)}`, a Mac and a result in the PR body or an explicit pass in a comment"
 
 
 def review_state(pr, head):
