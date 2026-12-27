@@ -60,7 +60,7 @@ test_detail_fetches_remaining_checks()
 
 
 def pr(body, comments=()):
-    return {"body": body, "comments": {"nodes": [{"body": c} for c in comments]}}
+    return {"body": body, "comments": {"nodes": [{"body": c, "url": "c"} for c in comments]}}
 
 
 cases = [
@@ -83,7 +83,23 @@ cases = [
         "**Risk:** two-way · M2\n**Not yet:** nothing"), True),
     ("regression row in a comment", "mesa", pr(
         f"**What:** x.\n**Tested:** J700 Neo at {HEAD[:9]}: deqp-vk 0 fail.\n**Risk:** two-way · Neo\n**Not yet:** nothing",
-        [f"J473 M2 mini at {HEAD[:10]}: piglit no regression, 0 fail"]), True),
+        [f"J473 M2 mini at {HEAD[:10]}: piglit PASS, 0 fail"]), True),
+    ("boot in progress on second Mac", "linux", pr(
+        f"**Tested:** J714s {HEAD[:9]} PASS.", [f"Booted {HEAD[:10]} once on J614s (initial boot):\nHDMI still to test."]), False),
+    ("answer template on second Mac", "linux", pr(
+        f"**Tested:** J714s {HEAD[:9]} PASS.", [f"J614s: `{HEAD[:10]} on <your Mac>: PASS`"]), False),
+    ("answer template in description", "linux", pr(
+        f"**Tested:** J714s {HEAD[:9]} PASS.\nJ614s: `{HEAD[:10]} on <your Mac>: PASS`"), False),
+    ("second Mac in another sentence", "mesa", pr(
+        f"**Tested:** J714s {HEAD[:9]} PASS. J614s has a different monitor."), False),
+    ("second Mac pass on old commit", "linux", pr(
+        f"**Tested:** J714s {HEAD[:9]} PASS. J614s passed on deadbeef1."), False),
+    ("second Mac did not pass", "linux", pr(
+        f"**Tested:** J714s {HEAD[:9]} PASS.", [f"J614s did not pass {HEAD[:9]}."]), False),
+    ("two completed comments", "linux", pr(
+        "**Tested:** host checks.", [f"J714s {HEAD[:9]} PASS.", f"J614s passed at {HEAD[:12]}."]), True),
+    ("two Macs sharing a result", "linux", pr(
+        f"**Tested:** J714s and J614s {HEAD[:9]} PASS."), True),
     ("one Mac outside regression repos", "speakerguardd", pr(
         f"**What:** x.\n**Tested:** J713 M4 Air at {HEAD[:9]}: tests pass.\n**Risk:** two-way · M4\n**Not yet:** nothing"), True),
     ("no runtime change", "linux", pr("**What:** docs.\n**Tested:** No runtime change.\n**Risk:** two-way · none\n**Not yet:** nothing"), True),

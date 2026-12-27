@@ -251,6 +251,27 @@ def excluded(repo, n, labels, author):
 OWED_RE = re.compile(r"\brows?\b[^.\n]{0,40}\b(still )?(owed|pending|outstanding|missing|to come|to run|not (yet )?(run|posted|done))|\b(still to run|rows? owed|owed rows?)\b", re.I)
 
 
+def hardware_sentences(pr):
+    if hasattr(R, "row_evidence"):
+        for _, sentence in R.row_evidence(pr):
+            yield sentence
+        return
+
+    # The readiness module on this branch predates the shared comment parser.
+    sources = [R.body_row_lines(pr["body"] or "")]
+    sources.extend(R.strip_comments(c.get("body") or "").splitlines()
+                   for c in pr["comments"]["nodes"] if R.MARKER not in (c.get("body") or ""))
+    for index, lines in enumerate(sources):
+        for line in lines:
+            if re.search(r"(?:<|&lt;)(?:your\s+)?(?:mac(?:book)?|board|model|machine|device)\b", line, re.I):
+                continue
+            if re.search(r"\b(?:not|no|never|without|\w+n't)\s+(?:yet\s+)?(?:a\s+)?[`*]*pass(?:ed|es)?\b", line, re.I):
+                continue
+            for sentence in R.row_sentences(line):
+                if index == 0 or re.search(r"\bpass(?:es|ed)?\b", sentence, re.I):
+                    yield sentence
+
+
 def strict_rows(pr, repo, head, labels):
     """Stricter than the readiness row check, for arming and merging (ORCH5 16:16, binding).
 
@@ -275,13 +296,12 @@ def strict_rows(pr, repo, head, labels):
     if R.HWOK_LABEL in labels:
         return ""
     macs = set()
-    texts = [R.strip_comments(pr["body"] or "")] + [R.strip_comments(c.get("body") or "") for c in pr["comments"]["nodes"] if R.MARKER not in (c.get("body") or "")]
-    for t in texts:
-        for line in t.splitlines():
-            if R.is_row(line, head):
-                names = [m.group(0).lower().replace(" ", "") for m in R.MAC_RE.finditer(line)]
-                boards = [x for x in names if re.fullmatch(r"[jk]\d{3}[a-z]{0,2}", x)]
-                macs.update(boards or names[:1])  # 'J413 M2 Air' is one Mac
+    for sentence in hardware_sentences(pr):
+        if not R.head_prefix_in(sentence, head):
+            continue
+        names = [m.group(0).lower().replace(" ", "") for m in R.MAC_RE.finditer(sentence)]
+        boards = [x for x in names if re.fullmatch(r"[jk]\d{3}[a-z]{0,2}", x)]
+        macs.update(boards or names[:1])  # 'J413 M2 Air' is one Mac
     if not macs:
         return "no hardware row at the head SHA"
     if repo in CFG.get("regression_repos", []) and len(macs) < 2:
