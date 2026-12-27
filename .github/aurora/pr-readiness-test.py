@@ -67,6 +67,27 @@ row = f"J616s tested at {X[:8]}: boots, 0 failed units"
 R = lambda p: m.find_row(p, {}, H)[0]
 reset(); TREES[H] = {"d/f.c": "1", "main.c": "9"}; TREES[X] = {"d/f.c": "1", "main.c": "8"}; BASEFILES[X] = ["d/f.c"]
 check("merge-forward keeps row", R(pr(["d/f.c"], body=row)), "ok")
+# A comment can be a request for testing or a progress report (#43).
+for source, sha in (("head", H[:12]), ("same files", X[:12])):
+    for reason, text in (
+        ("placeholder", f"`{sha} on <your Mac>: PASS`"),
+        ("board in request", f"J714s: `{sha} on <your Mac>: PASS`"),
+        ("model placeholder", f"`{sha} on <your MacBook>: PASS`"),
+        ("escaped placeholder", f"J714s `{sha} on &lt;board&gt;: PASS`"),
+        ("unfinished", f"Booted `aura.bin` from run 51030053932 (`{sha}`) once via aura-try on J614s:\n"
+                       "Leaving out PASS until I test HDMI."),
+        ("other sentence", f"J614s booted {sha}. The old image passed."),
+        ("negated pass", f"J614s did not pass at {sha}"),
+        ("withheld pass", f"J614s at {sha}: no PASS yet"),
+        ("zero failed alone", f"J614s {sha} booted, 0 failed units"),
+    ):
+        check(f"{source} comment rejects {reason}", R(pr(["d/f.c"], comments=[text])), "missing")
+    for result in ("PASS", "passed", "Passes"):
+        check(f"{source} comment accepts {result}",
+              R(pr(["d/f.c"], comments=[f"K114s {sha} smoke {result}, 0 failed units"])), "ok")
+    check(f"{source} body keeps booted", R(pr(["d/f.c"], body=f"J614s booted {sha}")), "ok")
+    check(f"{source} body rejects template",
+          R(pr(["d/f.c"], body=f"J614s: `{sha} on <your Mac>: PASS`")), "missing")
 reset(); TREES[H] = {"f.c": "2"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = ["f.c"]
 check("changed file drops row", R(pr(["f.c"], body=row)), "missing")
 reset(); TREES[H] = {"f.c": "1", "g.c": "base"}; TREES[X] = {"f.c": "1", "g.c": "pr"}; BASEFILES[X] = ["f.c", "g.c"]
@@ -82,7 +103,7 @@ reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = ["f.c"
 check("no Mac on the line", R(pr(["f.c"], body=f"tested at {X[:8]}: pass")), "missing")
 check("merged line not a row", R(pr(["f.c"], body=f"Merged {X[:8]} on J616s, tested ok")), "missing")
 reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = [f"x{i}" for i in range(300)]
-check("300-file base diff fails closed", R(pr(["f.c"], comments=[row])), "missing")
+check("300-file base diff fails closed", R(pr(["f.c"], comments=[row + ", PASS"])), "missing")
 reset(); TREES[H] = {"f.c": "1"}; TREES[X] = {"f.c": "1"}; BASEFILES[X] = []
 check("row commit already on base fails closed", R(pr(["f.c"], body=row)), "missing")
 # reviewer finding 1: submodule bump, mode change, symlink swap
@@ -359,7 +380,7 @@ check("PR without a carried row not re-read on a base move", run_main(P3, sf, tr
 os.unlink(sf)
 # GitHub answers `files: null` when it cannot compute a diff (linux#7257): unknown, not a crash and not an empty PR
 RULES = [("/f.c", "gpu")]
-def ev_files(files, labels=(), checks=(CR("build", "SUCCESS"),), suites=()):
+def approved_pr(files, labels=(), checks=(CR("build", "SUCCESS"),), suites=()):
     reset(); TREES[H] = {"f.c": "1"}
     p = pr(["f.c"], body="Tested: " + f"J616s tested at {H[:8]}: boots, 0 failed units" + "\nRisk: two-way, M2",
            checks=checks)
@@ -369,7 +390,15 @@ def ev_files(files, labels=(), checks=(CR("build", "SUCCESS"),), suites=()):
              reviews={"nodes": []})
     p["latestOpinionatedReviews"]["nodes"] = [{"state": "APPROVED", "author": {"login": "r"}, "authorAssociation": "MEMBER",
                                                "submittedAt": "2026-01-02T00:00:00Z", "url": "u", "commit": {"oid": H}}]
-    want, _, body, _, _ = m.evaluate(p, RULES, "")
+    return p
+for status, expected in (("booted", (True, False)), ("PASS", (False, True))):
+    p = approved_pr({"totalCount": 0, "nodes": []})
+    p["body"] = "Tested: host checks only\nRisk: two-way, M2"
+    p["comments"] = pr([], comments=[f"J614s {H[:8]} {status}"])["comments"]
+    want = m.evaluate(p, RULES, "")[0]
+    check("labels for comment " + status, ("needs-hw-row" in want, "ready-to-merge" in want), expected)
+def ev_files(*args, **kwargs):
+    want, _, body, _, _ = m.evaluate(approved_pr(*args, **kwargs), RULES, "")
     return "ready-to-merge" in want, sorted(l for l in want if l.startswith("area:")), 1 in m.UNSURE, "no file list" in body
 check("known files: ready, area set", ev_files({"totalCount": 1, "nodes": [{"path": "f.c", "changeType": "MODIFIED"}]}), (True, ["area:gpu"], False, False))
 check("null file list: not ready, areas kept, read again", ev_files(None, ["area:gpu"]), (False, ["area:gpu"], True, True))
